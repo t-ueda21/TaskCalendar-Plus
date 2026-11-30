@@ -832,15 +832,21 @@ export function startHeaderClock({ workEnd = "18:00", getWorkEnd } = {}) {
   const dateEl   = document.querySelector("[data-today-date]");
   if (!nowEl || !remEl) return;
 
-  let lastMinKey = "";
+  let lastDateKey = "", lastMinKey = "";
+  let timer;
 
   function tick() {
+    if (document.hidden) return;
     const now = new Date();
     nowEl.textContent = formatNow(now);
-    if (dateEl) dateEl.textContent = formatDateJP(now);
+    const dateKey = `${formatDateKey(now)}-${getLocale()}`;
+    if (dateEl && dateKey !== lastDateKey) {
+      dateEl.textContent = formatDateJP(now);
+      lastDateKey = dateKey;
+    }
 
     const currentWorkEnd = typeof getWorkEnd === "function" ? getWorkEnd() : workEnd;
-    const minKey = `${formatDateKey(now)}-${now.getHours()}-${now.getMinutes()}-${currentWorkEnd}-${getLocale()}`;
+    const minKey = `${dateKey}-${now.getHours()}-${now.getMinutes()}-${currentWorkEnd}`;
     if (minKey !== lastMinKey) {
       const endMinutes = timeToMinutes(currentWorkEnd);
       const nowMinutes = now.getHours() * 60 + now.getMinutes();
@@ -850,9 +856,19 @@ export function startHeaderClock({ workEnd = "18:00", getWorkEnd } = {}) {
     }
   }
 
-  tick();
+  function syncVisibility() {
+    if (document.hidden) {
+      clearInterval(timer);
+      timer = undefined;
+    } else if (timer === undefined) {
+      tick();
+      timer = setInterval(tick, 1000);
+    }
+  }
+
   document.addEventListener?.('tcplus:language', tick);
-  setInterval(tick, 1000);
+  document.addEventListener?.('visibilitychange', syncVisibility);
+  syncVisibility();
 }
 
 export function normalizeUrlAutoOpenTimes(value) {

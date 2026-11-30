@@ -198,7 +198,10 @@ function wireSettingsPages(settingsDialog) {
       panel.hidden = !active;
     });
     settingsDialog.querySelector('.settingsDialogBody').scrollTop = 0;
-    if (target === 'outlook') void loadOutlookCalendars(settingsDialog);
+    if (target === 'outlook') {
+      document.dispatchEvent(new Event('tcplus:refresh-outlook-jobs'));
+      void loadOutlookCalendars(settingsDialog);
+    }
   };
 
   tabButtons.forEach((btn) => {

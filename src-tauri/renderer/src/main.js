@@ -149,12 +149,20 @@ async function bootstrap() {
     mountViewTemplates();
     await window.tcplusUiPreferences?.ready;
     await Store.init();
-    const syncLanguage = () => {
-      setLocale(resolveLocale(Store.getSettings().uiLanguage, Store.getRuntimeInfo().osLocale));
+    const { osLocale } = Store.getRuntimeInfo();
+    let appliedLocale;
+    const syncLanguage = ({ uiLanguage }) => {
+      const locale = resolveLocale(uiLanguage, osLocale);
+      if (locale === appliedLocale) return;
+      appliedLocale = locale;
+      setLocale(locale);
       applyTranslations();
-      window.__TAURI__?.core?.invoke('set_ui_language',{locale:document.documentElement.lang}).catch(error=>console.warn('[native language]',error));
+      window.__TAURI__?.core?.invoke('set_ui_language', { locale }).catch(error => {
+        if (appliedLocale === locale) appliedLocale = undefined;
+        console.warn('[native language]', error);
+      });
     };
-    syncLanguage();
+    syncLanguage(Store.getSettings());
     wireOutlookLinks(Store);
     Store.subscribe("settings", syncLanguage);
     document.addEventListener('tcplus:language', () => { for (const view of _mountedViews.values()) view.activate?.(); });
@@ -170,7 +178,7 @@ async function bootstrap() {
       if (!document.querySelector('[data-settings-dialog]')?.open) applyUiColor(Store.getSettings().uiAccentColor);
     });
 
-    startHeaderClock({ getWorkEnd: () => Store.getSettings().workEnd });
+    startHeaderClock({ getWorkEnd: Store.getWorkEnd });
     _renderQuickLinks();
     Store.subscribe("settings", _renderQuickLinks);
     _wireShellNav();

@@ -19,8 +19,21 @@ try {
   ]);
   await h.boot();
   assert.equal(await h.page.locator('nav [data-nav-target="summary"]').count(),1,'Summary navigation must follow AI mode');
+  let releaseRefresh;
+  const pausedRefresh = new Promise(resolve => { releaseRefresh = resolve; });
+  await h.page.route('**/api/tasks', async route => {
+    await pausedRefresh;
+    await route.continue();
+  }, {times:1});
+  const refreshed = h.page.waitForResponse(response => response.url() === h.origin+'/api/tasks');
   await h.page.locator('nav [data-nav-target="summary"]').click();
   const root=h.page.locator('[data-view="summary"]');
+  const initialMetric = await root.locator('[data-summary-metric="total"]').elementHandle();
+  releaseRefresh();
+  assert.equal((await refreshed).status(), 304);
+  await h.page.waitForLoadState('networkidle');
+  assert.equal(await initialMetric.evaluate(node => node.isConnected), true,
+    'an unchanged task refresh must preserve the displayed Summary');
   const value=id=>root.locator(`[data-summary-metric="${id}"] [data-metric-value]`).innerText();
   const expectTotal=async expected=>{await h.page.waitForFunction(text=>document.querySelector('[data-view="summary"] [data-summary-metric="total"] [data-metric-value]')?.textContent.replace(/\s/g,'')===text,expected);};
   await expectTotal('4時間30分');

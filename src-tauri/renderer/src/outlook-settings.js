@@ -47,6 +47,7 @@ export function wireOutlookSync(dialog, Store, { getTagMgrMonth, getSelectedDate
         body: JSON.stringify({ mode: mode.value, startDate: start.value, endDate: end.value }), signal: controller.signal });
       const data = await response.json();
       if (!response.ok || !data.success) throw new Error(data.error || translate('outlook.failed'));
+      document.dispatchEvent(new Event('tcplus:refresh-outlook-jobs'));
       await Store.refreshTasks();
       if (active !== controller) return;
       status.textContent = translate('outlook.result', { added: data.added ?? 0, updated: data.updated ?? 0, deleted: data.deleted ?? 0, skipped: data.skipped ?? 0 });

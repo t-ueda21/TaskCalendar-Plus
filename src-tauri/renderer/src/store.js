@@ -174,14 +174,14 @@ function subscribe(channel, fn) {
   return () => _subscribers.get(channel)?.delete(fn); // unsubscribe
 }
 
-function publish(channel, payload) {
+function publish(channel, payload, changedTasks) {
   if (channel === "tasks") {
     _taskEtag = null;
     _invalidateTaskIndex();
   }
   if (["tasks", "tags", "settings"].includes(channel)) _clearSummaryCache();
   _subscribers.get(channel)?.forEach((fn) => {
-    try { fn(payload); } catch (e) { console.error("[store] subscriber error:", e); }
+    try { fn(payload, changedTasks); } catch (e) { console.error("[store] subscriber error:", e); }
   });
 }
 
@@ -417,7 +417,9 @@ function _refreshTaskSnapshot() {
   return _taskRefreshPromise;
 }
 
-async function _commitTaskMutation(generation, apply) {
+// Single-task saves can identify the affected rows (before and after an edit).
+// Bulk results and fresh snapshots may include other changes, so omit the hint.
+async function _commitTaskMutation(generation, apply, changedTasks) {
   if (_tasksGeneration !== generation) {
     // 保存応答より先に再取得や別の保存が完了した場合、古い配列へ追加・上書きしない。
     _taskEtag = null;
@@ -425,7 +427,7 @@ async function _commitTaskMutation(generation, apply) {
     await _refreshTaskSnapshot();
   } else {
     apply();
-    publish('tasks', _tasks);
+    publish('tasks', _tasks, changedTasks);
   }
 }
 
@@ -701,7 +703,8 @@ async function createTask(data) {
   try {
     const generation = _tasksGeneration;
     const createdTasks = await Promise.all(nextTasks.map((task) => _api.post("/tasks", task)));
-    await _commitTaskMutation(generation, () => _tasks.push(...createdTasks.filter(validateTask)));
+    const saved = createdTasks.filter(validateTask);
+    await _commitTaskMutation(generation, () => _tasks.push(...saved), saved);
     return createdTasks[0] ?? null;
   } catch (e) {
     throw _strictApiError(translate('ui.01f48f2110'), e);
@@ -850,7 +853,7 @@ async function updateTask(id, patch, { expectedUpdatedAt } = {}) {
       ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
     });
     if (!validateTask(saved)) throw new Error("API returned invalid task");
-    await _commitTaskMutation(generation, () => { _tasks[idx] = saved; });
+    await _commitTaskMutation(generation, () => { _tasks[idx] = saved; }, [_tasks[idx], saved]);
     return saved;
   } catch (e) {
     throw _strictApiError(translate('ui.7ab0e296d1'), e);
@@ -1109,7 +1112,7 @@ async function deleteTaskWithMode(id, mode = "single", { expectedUpdatedAt } = {
       const query = expectedUpdatedAt === undefined ? "" : `?expectedUpdatedAt=${encodeURIComponent(expectedUpdatedAt)}`;
       const generation = _tasksGeneration;
       await _api.del(`/tasks/${encodeURIComponent(id)}${query}`);
-      await _commitTaskMutation(generation, () => { _tasks = nextTasks; });
+      await _commitTaskMutation(generation, () => { _tasks = nextTasks; }, [target]);
     }
   } catch (e) {
     throw _strictApiError(translate('ui.a14cee8184'), e);
@@ -1169,6 +1172,10 @@ async function deleteTag(id) {
 
 // ── 設定 ─────────────────────────────────────────────
 let _settings = { ...DEFAULT_SETTINGS };
+
+function getWorkEnd() {
+  return _settings.workEnd;
+}
 
 function getSettings() {
   const normalized = _normalizeSettings(_settings);
@@ -1469,6 +1476,7 @@ export {
   deleteTag,
   // settings
   getSettings,
+  getWorkEnd,
   updateSettings,
   getTagsForMonth,
   hasMonthTagOrder,

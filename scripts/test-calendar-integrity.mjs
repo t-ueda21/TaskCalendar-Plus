@@ -241,18 +241,60 @@ const weekContext = vm.createContext({ mondayOfWeek: UI.mondayOfWeek, addDays: U
 vm.runInContext(weekSource, weekContext);
 assert.equal(vm.runInContext('formatDateKey(addDays(_weekMonday(), -1))', weekContext), '2026-09-27');
 
-let currentEnd = '18:00';
-let clockTick;
-const nowEl = { textContent: '' }, remainingEl = { textContent: '' };
+const { setLocale } = await import('../src-tauri/renderer/src/i18n.js');
 const originalDocument = globalThis.document;
-globalThis.document = { querySelector: (selector) => selector === '[data-now]' ? nowEl : selector === '[data-remaining]' ? remainingEl : null };
-const priorTimerCount = timers.length;
-UI.startHeaderClock({ getWorkEnd: () => currentEnd });
-clockTick = timers[priorTimerCount];
-const previous = remainingEl.textContent;
-currentEnd = '20:00'; clockTick();
-assert.notEqual(remainingEl.textContent, previous);
-globalThis.document = originalDocument;
+const OriginalDate = Date;
+const originalClearInterval = clearInterval;
+const writtenDates = [];
+const nowEl = {}, remainingEl = {};
+const clockLabels = {
+  '[data-now]': nowEl, '[data-remaining]': remainingEl,
+  '[data-today-date]': { set textContent(value) { writtenDates.push(value); } },
+};
+let clockTime = new OriginalDate(2026, 9, 31, 17, 59, 58).getTime();
+const firstClockTimer = timers.length;
+const clockTimers = () => timers.slice(firstClockTimer).filter(Boolean);
+try {
+  globalThis.document = Object.assign(new EventTarget(), {
+    hidden: false, querySelector: selector => clockLabels[selector],
+  });
+  globalThis.Date = class extends OriginalDate {
+    constructor(...args) { super(...(args.length ? args : [clockTime])); }
+  };
+  globalThis.clearInterval = id => { timers[id - 1] = null; };
+  UI.startHeaderClock({ getWorkEnd: Store.getWorkEnd });
+  assert.equal(nowEl.textContent, '17:59:58');
+  assert.equal(remainingEl.textContent, '0.02時間（1分）');
+  clockTime += 1000; clockTimers()[0]();
+  assert.equal(nowEl.textContent, '17:59:59');
+  assert.deepEqual(writtenDates, ['2026年10月31日'], 'seconds must not replace the same date label');
+  await Store.updateSettings({ workEnd: '20:00' });
+  clockTimers()[0]();
+  assert.equal(remainingEl.textContent, '2.02時間（121分）', 'saved work end applies within the current minute');
+  clockTime += 1000; clockTimers()[0]();
+  assert.equal(remainingEl.textContent, '2.00時間（120分）');
+  clockTime = new OriginalDate(2026, 10, 1, 0, 0, 1).getTime();
+  clockTimers()[0]();
+  assert.equal(writtenDates.at(-1), '2026年11月01日', 'midnight rolls the local date forward');
+  setLocale('en');
+  assert.equal(writtenDates.at(-1), '2026-11-01', 'language changes update the date immediately');
+  assert.equal(remainingEl.textContent, '20.00 h (1200 min)');
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(clockTimers().length, 0, 'the hidden header must stop its second timer');
+  clockTime = new OriginalDate(2026, 10, 2, 9, 30, 1).getTime();
+  setLocale('ja');
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(clockTimers().length, 1);
+  assert.equal(nowEl.textContent, '09:30:01');
+  assert.equal(writtenDates.at(-1), '2026年11月02日');
+  assert.equal(remainingEl.textContent, '10.50時間（630分）');
+} finally {
+  globalThis.document = originalDocument;
+  globalThis.Date = OriginalDate;
+  globalThis.clearInterval = originalClearInterval;
+}
 
 assert.ok(calls.some((call) => call.path === '/tasks/batch' && call.method === 'POST'));
 console.log('calendar integrity: recurrence, exceptions, CAS, Undo, tags, breaks, week, clock OK');
