@@ -1,4 +1,7 @@
 //! Persistent outbound Outlook operations; all COM work is delegated to the STA worker.
+mod worker;
+pub use worker::run as run_worker;
+
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,7 +19,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !attempts_exists {conn.execute("ALTER TABLE outlook_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",[])?;}
     let result_exists:bool=conn.query_row("SELECT count(*)>0 FROM pragma_table_info('outlook_jobs') WHERE name='result'",[],|r|r.get(0))?;
     if !result_exists {conn.execute("ALTER TABLE outlook_jobs ADD COLUMN result TEXT",[])?;}
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS outlook_series_results(task_id TEXT NOT NULL,revision INTEGER NOT NULL,request TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(task_id,revision));")?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS outlook_series_results(task_id TEXT NOT NULL,revision INTEGER NOT NULL,request TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(task_id,revision));
+      CREATE INDEX IF NOT EXISTS idx_outlook_jobs_status_operation ON outlook_jobs(status,operation);")?;
     conn.execute_batch("CREATE TABLE IF NOT EXISTS outlook_identity(id INTEGER PRIMARY KEY CHECK(id=1), namespace TEXT NOT NULL);
       INSERT OR IGNORE INTO outlook_identity VALUES(1,lower(hex(randomblob(16))));
       CREATE TABLE IF NOT EXISTS outlook_links(task_id TEXT PRIMARY KEY, calendar_name TEXT NOT NULL, entry_id TEXT, store_id TEXT, external_key TEXT NOT NULL UNIQUE);
@@ -93,7 +97,10 @@ pub fn disable(conn: &Connection, task_id: &str) -> rusqlite::Result<()> {
 }
 
 pub fn write_enabled(conn: &Connection) -> rusqlite::Result<bool> {
-    Ok(crate::repositories::settings_get(conn)?.and_then(|v|v.get("outlookWriteEnabled").and_then(Value::as_bool)).unwrap_or(false))
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key='main'
+         AND CASE WHEN json_valid(value) THEN json_type(value,'$.outlookWriteEnabled')='true' END)"
+    )?.query_row([], |row| row.get(0))
 }
 
 /// Rechecked by the STA worker while holding the database lock immediately before COM.
@@ -101,12 +108,67 @@ pub fn write_is_authorized(conn: &Connection, task_id: &str, operation: &str, re
     conn.query_row("SELECT EXISTS(SELECT 1 FROM outlook_job_status WHERE task_id=?1 AND operation=?2 AND revision=?3 AND status='working' AND authorized=1)",params![task_id,operation,revision],|row|row.get(0))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobStatus {
+    counts: Value,
+    pub jobs: Vec<Value>,
+    outbound_writes_enabled: bool,
+}
+
+pub fn read_status(conn: &Connection, failures_only: bool) -> rusqlite::Result<JobStatus> {
+    let counts = counts(conn)?;
+    let jobs = if !failures_only {
+        list(conn)?
+    } else if counts["failed"].as_u64() == Some(0) {
+        Vec::new()
+    } else {
+        failed_jobs(conn)?
+    };
+    Ok(JobStatus { counts, jobs, outbound_writes_enabled: write_enabled(conn).unwrap_or(false) })
+}
+
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let mut statement = conn.prepare("SELECT task_id,operation,display_status,last_error,payload,calendar_name,result FROM outlook_job_status ORDER BY CASE display_status WHEN 'failed' THEN 0 WHEN 'pending' THEN 1 WHEN 'working' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END,task_id LIMIT 200")?;
+    let mut statement = conn.prepare(
+        "SELECT task_id, operation, display_status, last_error, payload, calendar_name, result
+         FROM outlook_job_status
+         ORDER BY CASE display_status WHEN 'failed' THEN 0 WHEN 'pending' THEN 1
+             WHEN 'working' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END, task_id LIMIT 200"
+    )?;
     statement.query_map([], |row| {
         let payload: String = row.get(4)?;
-        let data: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        Ok(json!({"taskId":row.get::<_,String>(0)?,"operation":row.get::<_,String>(1)?,"status":row.get::<_,String>(2)?,"error":row.get::<_,String>(3)?,"title":data.get("title").or_else(||data.pointer("/request/payload/title")),"result":row.get::<_,Option<String>>(6)?.and_then(|raw|serde_json::from_str::<Value>(&raw).ok()),"calendarName":row.get::<_,Option<String>>(5)?.map(|value|crate::outlook::calendar_label(&value))}))
+        let calendar: Option<String> = row.get(5)?;
+        let result: Option<String> = row.get(6)?;
+        Ok(json!({
+            "taskId": row.get::<_, String>(0)?,
+            "operation": row.get::<_, String>(1)?,
+            "status": row.get::<_, String>(2)?,
+            "error": row.get::<_, String>(3)?,
+            "title": job_title(&payload),
+            "calendarName": calendar.as_deref().map(crate::outlook::calendar_label),
+            "result": result.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+        }))
+    })?.collect()
+}
+
+fn job_title(payload: &str) -> Value {
+    let data: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+    data.get("title").or_else(|| data.pointer("/request/payload/title")).cloned().unwrap_or(Value::Null)
+}
+
+fn failed_jobs(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = conn.prepare(
+        "SELECT task_id, last_error, payload FROM outlook_job_status
+         WHERE status = 'failed' AND display_status = 'failed' ORDER BY task_id LIMIT 200"
+    )?;
+    statement.query_map([], |row| {
+        let payload: String = row.get(2)?;
+        Ok(json!({
+            "taskId": row.get::<_, String>(0)?,
+            "status": "failed",
+            "error": row.get::<_, String>(1)?,
+            "title": job_title(&payload),
+        }))
     })?.collect()
 }
 
@@ -264,11 +326,24 @@ impl ClaimedJob {
     }
 }
 
+const NEXT_PENDING_JOB: &str =
+    "SELECT j.task_id,j.operation,j.payload,j.revision,l.calendar_name,l.entry_id,l.store_id,
+            l.external_key,l.remote_meta,j.force_write,l.deleted_by_app
+     FROM outlook_jobs j JOIN outlook_links l ON l.task_id=j.task_id
+     WHERE j.status='pending' AND EXISTS(
+         SELECT 1 FROM outlook_job_status s WHERE s.task_id=j.task_id AND s.authorized=1
+     )
+     ORDER BY CASE j.operation WHEN 'series' THEN 0 ELSE 1 END,json_extract(j.payload,'$.date'),j.rowid
+     LIMIT 1";
+
 pub async fn process_one(state: &crate::api::AppState) -> Result<bool, String> {
     let job = {
         let conn = state.conn.lock().map_err(|_| "Database lock failed")?;
+        if !write_enabled(&conn).map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
         use rusqlite::OptionalExtension;
-        let found = conn.query_row("SELECT j.task_id,j.operation,j.payload,j.revision,l.calendar_name,l.entry_id,l.store_id,l.external_key,l.remote_meta,j.force_write,l.deleted_by_app FROM outlook_jobs j JOIN outlook_links l ON l.task_id=j.task_id WHERE j.status='pending' AND EXISTS(SELECT 1 FROM outlook_job_status s WHERE s.task_id=j.task_id AND s.authorized=1) ORDER BY CASE j.operation WHEN 'series' THEN 0 ELSE 1 END,json_extract(j.payload,'$.date'),j.rowid LIMIT 1",[],ClaimedJob::from_row).optional().map_err(|e|e.to_string())?;
+        let found = conn.query_row(NEXT_PENDING_JOB, [], ClaimedJob::from_row).optional().map_err(|e|e.to_string())?;
         if let Some(ClaimedJob { id, revision, .. }) = &found { conn.execute("UPDATE outlook_jobs SET status='working',attempts=attempts+1 WHERE task_id=?1 AND revision=?2",params![id,revision]).map_err(|e|e.to_string())?; }
         found
     };
@@ -341,6 +416,20 @@ pub async fn process_one(state: &crate::api::AppState) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checking_a_drained_queue_skips_completed_history() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn, "2026-10").unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<2000)
+             INSERT INTO outlook_jobs(task_id,operation,payload,status) SELECT id,'delete','{}','done' FROM ids;"
+        ).unwrap();
+        let mut claim = conn.prepare(NEXT_PENDING_JOB).unwrap();
+        assert!(claim.query([]).unwrap().next().unwrap().is_none());
+        assert_eq!(claim.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+    }
+
     #[test]
     fn enabled_task_queues_updates_and_retains_deleted_identity() {
         let conn = Connection::open_in_memory().unwrap(); crate::db::migrate(&conn, "2026-10").unwrap();

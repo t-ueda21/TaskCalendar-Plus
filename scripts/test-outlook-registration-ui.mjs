@@ -7,7 +7,7 @@ const page=h.page;
 const output=process.env.TCPLUS_OUTLOOK_SCREENSHOTS;
 const shot=async name=>{if(output){fs.mkdirSync(output,{recursive:true});await page.screenshot({path:path.join(output,name+'.png')});}};
 try {
-  await page.route('**/api/outlook/jobs', route => route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({outboundWritesEnabled:false,jobs:[{taskId:'paused-task',title:'Paused edit',operation:'upsert',status:'paused',error:''}],counts:{pending:0,working:0,failed:0,paused:3,done:0}})}));
+  await page.route(url => url.pathname === '/api/outlook/jobs', route => route.fulfill({json:{outboundWritesEnabled:false,jobs:[],counts:{pending:0,working:0,failed:0,paused:3,done:0}}}));
   await h.boot();
   const calendar=page.locator('[data-view="calendar"]');
   const settings=page.locator('[data-settings-dialog]');

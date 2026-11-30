@@ -573,16 +573,29 @@ async fn outlook_auto_sync(State(state): State<AppState>) -> Response {
     outlook_sync(state, json!({"mode":"now"})).await
 }
 
-async fn outlook_job_list(State(state): State<AppState>) -> Response {
-    let conn = lock_conn(&state);
-    let counts = match crate::outlook_jobs::counts(&conn) { Ok(value)=>value,Err(error)=>return json_err(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()) };
-    match crate::outlook_jobs::list(&conn) {
-        Ok(mut jobs) => {
-            let locale = REQUEST_LOCALE.try_with(Clone::clone).unwrap_or_else(|_| "ja".into());
-            for job in &mut jobs { if let Some(error) = job["error"].as_str().filter(|s|!s.is_empty()) { let details=error.to_string(); job["error"]=json!(crate::locale::error_text(&details,&locale,"outlook.failed"));job["details"]=json!(details); } }
-            json_ok(json!({"jobs":jobs,"counts":counts,"outboundWritesEnabled":crate::outlook_jobs::write_enabled(&conn).unwrap_or(false)}))
-        }, Err(error) => json_err(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()),
+#[derive(serde::Deserialize)]
+struct OutlookJobQuery {
+    view: Option<String>,
+}
+
+async fn outlook_job_list(
+    State(state): State<AppState>,
+    Query(query): Query<OutlookJobQuery>,
+) -> Response {
+    let failures_only = query.view.as_deref() == Some("status");
+    let mut status = match crate::outlook_jobs::read_status(&lock_conn(&state), failures_only) {
+        Ok(status) => status,
+        Err(error) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let locale = REQUEST_LOCALE.try_with(Clone::clone).unwrap_or_else(|_| "ja".into());
+    for job in &mut status.jobs {
+        if let Some(message) = job["error"].as_str().filter(|message| !message.is_empty()) {
+            let translated = crate::locale::error_text(message, &locale, "outlook.failed");
+            job["details"] = job["error"].take();
+            job["error"] = json!(translated);
+        }
     }
+    json_ok(status)
 }
 
 async fn outlook_job_retry(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -1116,6 +1129,60 @@ mod tests {
         assert_eq!(repo::tasks_list(&conn).unwrap().len(),2,"confirmation must not delete tasks");
     }
 
+    #[tokio::test]
+    async fn outbound_worker_drains_the_startup_queue_and_wakes_for_resume_and_retry() {
+        use std::{future::Future, task::{Context, Waker}};
+
+        let (state, _tmp) = test_state();
+        set_settings(&state, json!({"outlookWriteEnabled":true}));
+        {
+            let db = lock_conn(&state);
+            db.execute("INSERT INTO tasks(id,date,created_at,updated_at) VALUES('a','2026-10-07','x','x')", []).unwrap();
+            crate::outlook_jobs::enable(&db, "a").unwrap();
+            // A payload missing required fields fails locally before the COM call.
+            db.execute("UPDATE outlook_jobs SET payload='{}' WHERE task_id='a'", []).unwrap();
+        }
+
+        let mut worker = std::pin::pin!(crate::outlook_jobs::run_worker(state.clone()));
+        let mut drain = || {
+            assert!(worker.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        };
+        let job = || lock_conn(&state).query_row(
+            "SELECT status,attempts FROM outlook_jobs WHERE task_id='a'", [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        ).unwrap();
+
+        drain();
+        assert_eq!(job(), ("failed".into(), 1));
+        assert_eq!(crate::outlook_jobs::retry(&lock_conn(&state), "a").unwrap(), 1);
+        set_settings(&state, json!({"outlookWriteEnabled":false}));
+        drain();
+        assert_eq!(job(), ("pending".into(), 1));
+        set_settings(&state, json!({"outlookWriteEnabled":true}));
+        drain();
+        assert_eq!(job(), ("failed".into(), 2));
+        assert_eq!(crate::outlook_jobs::retry(&lock_conn(&state), "a").unwrap(), 1);
+        drain();
+        assert_eq!(job(), ("failed".into(), 3));
+    }
+
+    #[tokio::test]
+    async fn globally_paused_outbound_worker_skips_the_queue_query() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let (state, _tmp) = test_state();
+        {
+            let db = lock_conn(&state);
+            db.execute("INSERT INTO tasks(id,date,created_at,updated_at) VALUES('a','2026-10-07','x','x')", []).unwrap();
+            crate::outlook_jobs::enable(&db, "a").unwrap();
+            db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read { table_name: "outlook_jobs", .. } => Authorization::Deny,
+                _ => Authorization::Allow,
+            })).unwrap();
+        }
+        assert!(!crate::outlook_jobs::process_one(&state).await.unwrap());
+    }
+
     fn test_state() -> (AppState, tempfile::TempDir) {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn, "2026-08").unwrap();
@@ -1136,6 +1203,44 @@ mod tests {
     fn set_settings(state: &AppState, value: Value) {
         let conn = state.conn.lock().unwrap();
         repo::settings_set(&conn, &value).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outlook_status_panel_keeps_counts_and_only_returns_visible_errors() {
+        let (state, _tmp) = test_state();
+        set_settings(&state, json!({"outlookWriteEnabled":true,"uiLanguage":"en"}));
+        let router = build_router(state.clone());
+        state.conn.lock().unwrap().execute_batch(
+            "INSERT INTO outlook_jobs(task_id,operation,payload,status)
+             VALUES ('finished','delete','{}','done'), ('unlinked','delete','{}','failed')"
+        ).unwrap();
+        let (_, quiet) = send(&router, "GET", "/api/outlook/jobs?view=status", None).await;
+        assert_eq!(quiet["counts"]["done"], 1);
+        assert_eq!(quiet["counts"]["paused"], 1);
+        assert_eq!(quiet["jobs"], json!([]));
+
+        {
+            let conn = state.conn.lock().unwrap();
+            conn.execute("INSERT INTO outlook_links(task_id,calendar_name,external_key,sync_enabled)
+                          VALUES ('failed','calendar','test:failed',1)", []).unwrap();
+            conn.execute("INSERT INTO outlook_jobs(task_id,operation,payload,status,last_error)
+                          VALUES ('failed','delete',?1,'failed','fixture error')",
+                         [json!({"title":"Meeting"}).to_string()]).unwrap();
+        }
+        let (_, full) = send(&router, "GET", "/api/outlook/jobs", None).await;
+        let (status, panel) = send(&router, "GET", "/api/outlook/jobs?view=status", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(full["jobs"].as_array().unwrap().len(), 3);
+        assert_eq!(panel["counts"], full["counts"]);
+        assert_eq!(panel["counts"]["failed"], 1);
+        assert_eq!(panel["outboundWritesEnabled"], true);
+        assert_eq!(panel["jobs"].as_array().unwrap().len(), 1);
+        let failure = &panel["jobs"][0];
+        assert_eq!(failure["taskId"], "failed");
+        assert_eq!(failure["status"], "failed");
+        assert_eq!(failure["title"], "Meeting");
+        assert_eq!(failure["error"], full["jobs"][0]["error"]);
+        assert_eq!(failure["details"], "fixture error");
     }
 
     /// 固定のJSON/テキストを標準出力へ返すだけの偽CLI(Windowsのバッチファイル)を作る。

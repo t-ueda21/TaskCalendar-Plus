@@ -195,35 +195,19 @@ fn set_tray_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> 
 
 struct StaticRoot(std::path::PathBuf);
 
-// Outlook自動同期ループ。設定のoutlookAutoSync/outlookAutoSyncIntervalMinを
-// ポーリングし、有効時のみ指定間隔でPOST /api/outlook/auto-syncを呼ぶ。
-async fn outlook_auto_sync_loop(base_url: String, api_token: String) {
-    let client = reqwest::Client::new();
+// 自動同期を無効にしている間は、共有DBで設定だけを確認する。
+async fn outlook_auto_sync_loop(
+    base_url: String,
+    api_token: String,
+    conn: Arc<Mutex<rusqlite::Connection>>,
+) {
+    let mut client = None;
     loop {
-        let settings: Option<serde_json::Value> = match client
-            .get(format!("{base_url}/api/settings"))
-            .header(api::API_TOKEN_HEADER, &api_token)
-            .send()
-            .await
-        {
-            Ok(res) => res.json().await.ok(),
-            Err(_) => None,
-        };
-
-        let Some(settings) = settings else {
+        let settings = conn.lock().ok().and_then(|db| repositories::settings_get(&db).ok().flatten());
+        let Some(settings) = settings.filter(|s| s.get("outlookAutoSync").and_then(|v| v.as_bool()) == Some(true)) else {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             continue;
         };
-
-        let auto_sync_enabled = settings
-            .get("outlookAutoSync")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !auto_sync_enabled {
-            // 無効時は1分後に再チェックする。
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            continue;
-        }
 
         let interval_min = settings
             .get("outlookAutoSyncIntervalMin")
@@ -231,7 +215,7 @@ async fn outlook_auto_sync_loop(base_url: String, api_token: String) {
             .map(|n| n.max(1.0) as u64)
             .unwrap_or(10);
 
-        match client
+        match client.get_or_insert_with(reqwest::Client::new)
             .post(format!("{base_url}/api/outlook/auto-sync"))
             .header(api::API_TOKEN_HEADER, &api_token)
             .header("Content-Type", "application/json")
@@ -409,18 +393,9 @@ fn main() {
             // Isolated diagnostic/E2E data must never write to the user's real
             // calendar. Live testing can opt in only with a dedicated test calendar.
             if std::env::var_os("TCPLUS_DATA_DIR").is_none() || std::env::var("TCPLUS_ALLOW_EXTERNAL_SYNC").as_deref() == Ok("1") {
-                let outbound_state = state.clone();
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        match outlook_jobs::process_one(&outbound_state).await {
-                            Ok(true) => continue,
-                            Ok(false) => {},
-                            Err(error) => eprintln!("[Outlook outbound] {error}"),
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    }
-                });
+                tauri::async_runtime::spawn(outlook_jobs::run_worker(state.clone()));
             }
+            let auto_sync_conn = Arc::clone(&state.conn);
             let router = api::build_router(state);
 
             tauri::async_runtime::spawn(async move {
@@ -442,6 +417,7 @@ fn main() {
                 tauri::async_runtime::spawn(outlook_auto_sync_loop(
                     format!("http://127.0.0.1:{port}"),
                     api_token,
+                    auto_sync_conn,
                 ));
 
                 axum::serve(listener, router)

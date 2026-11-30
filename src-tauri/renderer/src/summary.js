@@ -43,16 +43,22 @@ function render() {
     setStatus(state.refreshError ? 'summary.refreshError' : '');
   } catch (error) {
     console.error('[summary] Unable to aggregate', error);
+    invalidate();
     setStatus('summary.calculateError');
   }
 }
 
 async function refresh() {
   if (pendingRefresh) return pendingRefresh;
+  const previousError = state.refreshError;
   pendingRefresh = (async () => {
     try { await Store.refreshTasks(); state.refreshError = false; }
     catch { state.refreshError = true; }
-    finally { pendingRefresh = null; render(); }
+    finally {
+      pendingRefresh = null;
+      // Changed snapshots already rendered via the Store's tasks subscription.
+      if (state.refreshError !== previousError || cachedModel?.today !== todayInJst()) render();
+    }
   })();
   return pendingRefresh;
 }
