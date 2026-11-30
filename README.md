@@ -1,12 +1,12 @@
 # TaskCalendar+
 
-> **v4.0.5**では、AIモードの残業・合計時間の集計を画面と揃え、明確な数値質問はAIを起動せずに回答します。期間比較や空き時間の確認にも対応しました。[更新内容](docs/releases/v4.0.5.md)を確認できます。
+> **v4.0.6**では、Outlookへの送信待ちがないときの通信と画面の書き換えを減らしました。ヘッダー時計や言語設定の処理も軽くなりました。[更新内容](docs/releases/v4.0.6.md)
 
 [v3.0.4の更新画面とリファクタリングの前後比較](docs/reviews/v3.0.4.md)も掲載しています。
 
 **予定を入れる。作業時間を見渡す。日報にまとめる。**
 
-v4.0.5は[EXE](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.5/TaskCalendar%2B_4.0.5_x64-setup.exe)／[インストーラー入りZIP](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.5/TaskCalendar%2B_4.0.5_x64-setup.zip)から取得できます。ZIPは展開後にインストーラーを実行します。通常のアプリ内更新にも対応します。
+v4.0.6は[EXE](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.6/TaskCalendar%2B_4.0.6_x64-setup.exe)／[インストーラー入りZIP](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.6/TaskCalendar%2B_4.0.6_x64-setup.zip)から取得できます。ZIPは展開後にインストーラーを実行します。通常のアプリ内更新にも対応します。
 
 TaskCalendar+ は、予定と作業記録をカレンダーで管理する Windows アプリです。案件や作業の種類ごとにタグを付けると、一日・一か月の工数を集計できます。
 
