@@ -578,23 +578,24 @@ struct OutlookJobQuery {
     view: Option<String>,
 }
 
-async fn outlook_job_list(State(state): State<AppState>, Query(query): Query<OutlookJobQuery>) -> Response {
-    let conn = lock_conn(&state);
-    let counts = match crate::outlook_jobs::counts(&conn) { Ok(value)=>value,Err(error)=>return json_err(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()) };
-    let jobs = match query.view.as_deref() {
-        Some("status") if counts["failed"].as_u64() == Some(0) => Ok(Vec::new()),
-        Some("status") => crate::outlook_jobs::failed_jobs(&conn),
-        _ => crate::outlook_jobs::list(&conn),
+async fn outlook_job_list(
+    State(state): State<AppState>,
+    Query(query): Query<OutlookJobQuery>,
+) -> Response {
+    let failures_only = query.view.as_deref() == Some("status");
+    let mut status = match crate::outlook_jobs::read_status(&lock_conn(&state), failures_only) {
+        Ok(status) => status,
+        Err(error) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    let enabled = crate::outlook_jobs::write_enabled(&conn).unwrap_or(false);
-    drop(conn);
-    match jobs {
-        Ok(mut jobs) => {
-            let locale = REQUEST_LOCALE.try_with(Clone::clone).unwrap_or_else(|_| "ja".into());
-            for job in &mut jobs { if let Some(error) = job["error"].as_str().filter(|s|!s.is_empty()) { let details=error.to_string(); job["error"]=json!(crate::locale::error_text(&details,&locale,"outlook.failed"));job["details"]=json!(details); } }
-            json_ok(json!({"jobs":jobs,"counts":counts,"outboundWritesEnabled":enabled}))
-        }, Err(error) => json_err(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()),
+    let locale = REQUEST_LOCALE.try_with(Clone::clone).unwrap_or_else(|_| "ja".into());
+    for job in &mut status.jobs {
+        if let Some(message) = job["error"].as_str().filter(|message| !message.is_empty()) {
+            let translated = crate::locale::error_text(message, &locale, "outlook.failed");
+            job["details"] = job["error"].take();
+            job["error"] = json!(translated);
+        }
     }
+    json_ok(status)
 }
 
 async fn outlook_job_retry(State(state): State<AppState>, Path(id): Path<String>) -> Response {

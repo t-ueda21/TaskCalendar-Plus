@@ -108,11 +108,46 @@ pub fn write_is_authorized(conn: &Connection, task_id: &str, operation: &str, re
     conn.query_row("SELECT EXISTS(SELECT 1 FROM outlook_job_status WHERE task_id=?1 AND operation=?2 AND revision=?3 AND status='working' AND authorized=1)",params![task_id,operation,revision],|row|row.get(0))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobStatus {
+    counts: Value,
+    pub jobs: Vec<Value>,
+    outbound_writes_enabled: bool,
+}
+
+pub fn read_status(conn: &Connection, failures_only: bool) -> rusqlite::Result<JobStatus> {
+    let counts = counts(conn)?;
+    let jobs = if !failures_only {
+        list(conn)?
+    } else if counts["failed"].as_u64() == Some(0) {
+        Vec::new()
+    } else {
+        failed_jobs(conn)?
+    };
+    Ok(JobStatus { counts, jobs, outbound_writes_enabled: write_enabled(conn).unwrap_or(false) })
+}
+
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let mut statement = conn.prepare("SELECT task_id,operation,display_status,last_error,payload,calendar_name,result FROM outlook_job_status ORDER BY CASE display_status WHEN 'failed' THEN 0 WHEN 'pending' THEN 1 WHEN 'working' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END,task_id LIMIT 200")?;
+    let mut statement = conn.prepare(
+        "SELECT task_id, operation, display_status, last_error, payload, calendar_name, result
+         FROM outlook_job_status
+         ORDER BY CASE display_status WHEN 'failed' THEN 0 WHEN 'pending' THEN 1
+             WHEN 'working' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END, task_id LIMIT 200"
+    )?;
     statement.query_map([], |row| {
         let payload: String = row.get(4)?;
-        Ok(json!({"taskId":row.get::<_,String>(0)?,"operation":row.get::<_,String>(1)?,"status":row.get::<_,String>(2)?,"error":row.get::<_,String>(3)?,"title":job_title(&payload),"result":row.get::<_,Option<String>>(6)?.and_then(|raw|serde_json::from_str::<Value>(&raw).ok()),"calendarName":row.get::<_,Option<String>>(5)?.map(|value|crate::outlook::calendar_label(&value))}))
+        let calendar: Option<String> = row.get(5)?;
+        let result: Option<String> = row.get(6)?;
+        Ok(json!({
+            "taskId": row.get::<_, String>(0)?,
+            "operation": row.get::<_, String>(1)?,
+            "status": row.get::<_, String>(2)?,
+            "error": row.get::<_, String>(3)?,
+            "title": job_title(&payload),
+            "calendarName": calendar.as_deref().map(crate::outlook::calendar_label),
+            "result": result.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+        }))
     })?.collect()
 }
 
@@ -121,7 +156,7 @@ fn job_title(payload: &str) -> Value {
     data.get("title").or_else(|| data.pointer("/request/payload/title")).cloned().unwrap_or(Value::Null)
 }
 
-pub fn failed_jobs(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+fn failed_jobs(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut statement = conn.prepare(
         "SELECT task_id, last_error, payload FROM outlook_job_status
          WHERE status = 'failed' AND display_status = 'failed' ORDER BY task_id LIMIT 200"
