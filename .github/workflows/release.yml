@@ -1,118 +1,124 @@
-name: Windows Release
-
+name: Windows packaged idle and release verification
+run-name: Verify ${{ inputs.phase }} for ${{ inputs.tag }}
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing version tag (for example v0.1.0)'
-        required: true
         type: string
-      stage_only:
-        description: 'Build and upload workflow artifacts without editing a GitHub Release'
-        type: boolean
-        default: false
-
+        required: true
+      phase:
+        type: choice
+        options: [baseline, package, updates]
+        required: true
+      build_run:
+        type: string
+      source_sha:
+        type: string
+      expected_sha:
+        type: string
+      previous_sha:
+        type: string
+        default: 547c597e85ee35ffbe23cb580780ea957583338b78b0bcffa714da2995490aee
 permissions:
   contents: read
-
-concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: false
-
+  actions: read
 jobs:
-  release:
+  verify:
     runs-on: windows-latest
-    permissions:
-      contents: write
+    timeout-minutes: 15
     env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      VERIFY_TAG: ${{ inputs.tag }}
+      VERIFY_PHASE: ${{ inputs.phase }}
+      EXPECTED_SHA: ${{ inputs.expected_sha }}
+      PREVIOUS_SHA: ${{ inputs.previous_sha }}
+      BUILD_RUN: ${{ inputs.build_run }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      TCPLUS_ALLOW_EXTERNAL_SYNC: '0'
     steps:
+      - name: Guard verification branch and input identity
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REPOSITORY -ne 't-ueda21/TaskCalendar-Plus' -or $env:GITHUB_REF_NAME -ne 'codex/verify-v4.0.6-packaged' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted verification-branch runner required' }
+          if ($env:PREVIOUS_SHA -ne '547c597e85ee35ffbe23cb580780ea957583338b78b0bcffa714da2995490aee') { throw 'Unexpected previous signed installer digest' }
+          if ($env:VERIFY_PHASE -eq 'baseline') {
+            if ($env:VERIFY_TAG -ne 'v4.0.5') { throw 'Baseline must exercise the published v4.0.5' }
+          } elseif ($env:VERIFY_PHASE -in @('package','updates')) {
+            if ($env:VERIFY_TAG -ne 'v4.0.6' -or $env:SOURCE_SHA -notmatch '^[0-9a-f]{40}$' -or $env:BUILD_RUN -notmatch '^\d+$' -or $env:EXPECTED_SHA -notmatch '^[0-9a-f]{64}$') { throw 'Expected v4.0.6 signed build identity' }
+          } else { throw 'Unknown phase' }
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.stage_only && github.sha || inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: actions/checkout@v4
         with:
-          components: clippy
+          ref: ${{ inputs.tag }}
+          path: app-source
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install isolated renderer test browser
+      - name: Check tagged source and official build
         shell: pwsh
-        run: |
-          $testDependencies = Join-Path $env:RUNNER_TEMP 'tcplus-test-dependencies'
-          npm install --prefix $testDependencies --no-package-lock --no-save playwright@1.62.1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $testModules = Join-Path $testDependencies 'node_modules'
-          "TCPLUS_TEST_NODE_MODULES=$testModules" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          node (Join-Path $testModules 'playwright/cli.js') install chromium
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Validate version
-        run: node scripts/release-manifest.mjs --check
-      - name: Test
-        shell: pwsh
-        run: |
-          cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem scripts/test-* -File | ForEach-Object {
-            node $_.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Test failed: $($_.Name)" }
-          }
-      - name: Build signed updater installer
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx --yes @tauri-apps/cli@2.11.5 build --ci --bundles nsis -- --locked
-      - name: Create stable update feed (skip prereleases)
-        run: node scripts/release-manifest.mjs
-      - name: Create installer ZIP and stage distribution files
-        shell: pwsh
-        run: |
-          $assetJson = node scripts/release-manifest.mjs --assets
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $assets = @($assetJson | ConvertFrom-Json)
-          $archive = [System.IO.Path]::ChangeExtension([string]$assets[0], '.zip')
-          Compress-Archive -LiteralPath $assets[0] -DestinationPath $archive -CompressionLevel Optimal
-          $assets += $archive
-          $distribution = Join-Path $env:RUNNER_TEMP 'taskcalendar-distribution'
-          New-Item -ItemType Directory -Path $distribution -Force | Out-Null
-          foreach ($asset in $assets) {
-            Copy-Item -LiteralPath $asset -Destination $distribution
-          }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: taskcalendar-distribution
-          path: ${{ runner.temp }}/taskcalendar-distribution/*
-          if-no-files-found: error
-      - name: Create draft release
-        if: inputs.stage_only != true
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          $tagSha = git -C app-source rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Tag checkout missing' }
+          if ($env:VERIFY_PHASE -eq 'baseline') {
+            if ($tagSha -ne 'f86de3395db58006f25a59d1b9f538500f6b8f9d') { throw 'Unexpected baseline tag SHA' }
+          } else {
+            $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $run.path -ne '.github/workflows/release.yml' -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or $run.head_sha -ne $env:SOURCE_SHA -or $tagSha -ne $env:SOURCE_SHA) { throw 'Expected successful official build and matching version tag' }
+          }
+      - uses: actions/download-artifact@v4
+        if: inputs.phase != 'baseline'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run }}
+          name: taskcalendar-distribution
+          path: ${{ runner.temp }}/current-distribution
+      - name: Verify exact signed installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $previous = Join-Path $env:RUNNER_TEMP 'previous-distribution'
+          $report = Join-Path $env:GITHUB_WORKSPACE 'verification-report'
+          New-Item -ItemType Directory -Path $previous,$report -Force | Out-Null
+          gh release download v4.0.5 --repo $env:GITHUB_REPOSITORY --dir $previous --pattern '*_x64-setup.exe' --pattern '*_x64-setup.exe.sig'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $old = Join-Path $previous 'TaskCalendar+_4.0.5_x64-setup.exe'
+          $oldResult = node .github/release-verification/verify-signed.mjs $old app-source/src-tauri/tauri.conf.json $env:PREVIOUS_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Previous installer verification failed' }
+          $signed = @(($oldResult | ConvertFrom-Json))
+          "OLD_INSTALLER=$old" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          if ($env:VERIFY_PHASE -ne 'baseline') {
+            $new = Join-Path $env:RUNNER_TEMP 'current-distribution/TaskCalendar+_4.0.6_x64-setup.exe'
+            $newResult = node .github/release-verification/verify-signed.mjs $new app-source/src-tauri/tauri.conf.json $env:EXPECTED_SHA
+            if ($LASTEXITCODE -ne 0) { throw 'Current installer verification failed' }
+            $signed += ($newResult | ConvertFrom-Json)
+            "NEW_INSTALLER=$new" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          ConvertTo-Json -InputObject $signed -Depth 3 | Set-Content (Join-Path $report 'installer-signatures.json')
+      - name: Ensure Microsoft WebView2 runtime
         shell: pwsh
         run: |
-          $notesPath = "docs/releases/$env:RELEASE_TAG.md"
-          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $isPrerelease = $version.Contains('-')
-          $releaseFlags = @()
-          if ($isPrerelease) { $releaseFlags += @('--prerelease', '--latest=false') }
-          $existing = gh release view $env:RELEASE_TAG --json isDraft 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            if (-not ($existing | ConvertFrom-Json).isDraft) { throw 'Refusing to overwrite a published release' }
-            gh release edit $env:RELEASE_TAG --notes-file $notesPath @releaseFlags
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            gh release create $env:RELEASE_TAG --verify-tag --draft --title "TaskCalendar+ $env:RELEASE_TAG" --notes-file $notesPath @releaseFlags
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ErrorActionPreference = 'Stop'
+          $locations = @("${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application", "$env:ProgramFiles\Microsoft\EdgeWebView\Application")
+          $runtime = @($locations | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -Filter msedgewebview2.exe })
+          if ($runtime.Count -eq 0) {
+            $bootstrapper = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper
+            $signature = Get-AuthenticodeSignature -LiteralPath $bootstrapper
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Untrusted WebView2 bootstrapper' }
+            $process = Start-Process -FilePath $bootstrapper -ArgumentList '/silent','/install' -Wait -PassThru
+            if ($process.ExitCode -notin @(0,3010)) { throw "WebView2 installation failed: $($process.ExitCode)" }
           }
-          $assetJson = node scripts/release-manifest.mjs --assets
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $assets = @($assetJson | ConvertFrom-Json)
-          $assets += [System.IO.Path]::ChangeExtension([string]$assets[0], '.zip')
-          gh release upload $env:RELEASE_TAG @assets --clobber
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install and exercise exact packaged app
+        shell: pwsh
+        run: ./.github/release-verification/verify-installed.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: packaged-verification-${{ inputs.phase }}
+          path: verification-report/*
+          if-no-files-found: warn
