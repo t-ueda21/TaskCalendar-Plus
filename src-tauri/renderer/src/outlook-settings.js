@@ -1,6 +1,7 @@
 import { formatDateKey } from './ui-utils.js';
 import { t as translate } from './i18n.js';
 import { wireLegacySourceReview } from './outlook-legacy-source.js';
+import { nativeChangesConnected } from './native-changes.js';
 
 export function rangePreset(kind, selected = new Date(), now = new Date()) {
   const date = kind === 'view' ? new Date(selected) : new Date(now);
@@ -9,6 +10,18 @@ export function rangePreset(kind, selected = new Date(), now = new Date()) {
   if (kind === 'month') { start.setDate(1); end = new Date(start.getFullYear(), start.getMonth() + 1, 0); }
   else { start.setDate(start.getDate() - ((start.getDay() + 6) % 7)); end = new Date(start); end.setDate(start.getDate() + 6); }
   return { startDate: formatDateKey(start), endDate: formatDateKey(end) };
+}
+
+async function refreshImportedTasks(Store) {
+  try {
+    // A published task snapshot already asks the Outlook monitor to refresh.
+    if (!await Store.refreshTasks({ afterChange: true })) {
+      document.dispatchEvent(new Event('tcplus:refresh-outlook-jobs'));
+    }
+  } catch (error) {
+    document.dispatchEvent(new CustomEvent('tcplus:reconcile-data', { detail: { tasks: true, jobs: true } }));
+    throw error;
+  }
 }
 
 export function wireOutlookSync(dialog, Store, { getTagMgrMonth, getSelectedDate } = {}) {
@@ -47,8 +60,9 @@ export function wireOutlookSync(dialog, Store, { getTagMgrMonth, getSelectedDate
         body: JSON.stringify({ mode: mode.value, startDate: start.value, endDate: end.value }), signal: controller.signal });
       const data = await response.json();
       if (!response.ok || !data.success) throw new Error(data.error || translate('outlook.failed'));
-      document.dispatchEvent(new Event('tcplus:refresh-outlook-jobs'));
-      await Store.refreshTasks();
+      if (data.dataChangeNotified !== true || !nativeChangesConnected) {
+        await refreshImportedTasks(Store);
+      }
       if (active !== controller) return;
       status.textContent = translate('outlook.result', { added: data.added ?? 0, updated: data.updated ?? 0, deleted: data.deleted ?? 0, skipped: data.skipped ?? 0 });
       if (Number(data.conflicts) > 0) status.textContent += ' ' + translate('outlook.conflicts', { count: data.conflicts });

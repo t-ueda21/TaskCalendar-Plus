@@ -426,12 +426,12 @@ function _wireThemeToggle(settingsDialog) {
   });
 }
 
-// カレンダー/タスク一覧/AIモードの3画面が同じ設定ダイアログ要素を共有しているため、各画面のinit()から
+// 各画面が同じ設定ダイアログ要素を共有しているため、それぞれのinit()から
 // wireSettingsDialog()が複数回呼ばれる。ダイアログ本体の配線(休憩時間追加・保存・
 // タグ管理など)を毎回やり直すと、その回数分イベントリスナーが重複登録され、
 // 例えば「休憩時間を追加」を1回押しただけで行が複数追加される不具合になる。
 // そのため実体の配線は要素ごとに1回だけ行い、画面ごとに異なる
-// onAfterSave/getTagMgrSeedDate等は「どの画面の⚙設定ボタンが押されたか」に応じて
+// getTagMgrSeedDate等は「どの画面の⚙設定ボタンが押されたか」に応じて
 // state.activeConfigへ都度差し替える。
 function _wireSettingsDialogCore(settingsDialog, Store) {
   wireUiColorPicker(settingsDialog, Store);
@@ -554,7 +554,6 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
   const saveSettings = async () => {
     if (savingSettings || confirmingSettings || !validateSelectedLocalAi(settingsDialog)) return false;
     const savingSession = dialogSession;
-    const onAfterSave = getConfig().onAfterSave;
     const current = Store.getSettings();
     const nextProvider = settingsDialog.querySelector("[data-ai-provider-select]")?.value ?? "none";
     const nextCliEnabled = Boolean(settingsDialog.querySelector("[data-ai-cli-enabled]")?.checked);
@@ -605,7 +604,6 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
         console.error("[tray] アイコン表示の切り替えに失敗しました:", error);
       }
       if (dialogSession === savingSession) settingsDialog.close();
-      onAfterSave?.(patch);
       return dialogSession === savingSession;
     } catch (error) {
       await showAppAlert(translate('ui.008379f02c', { p0: (String(error?.message ?? error)) }), { tone: 'error' });
@@ -731,20 +729,19 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
 /**
  * 設定ダイアログ全体(ページ切替・休憩時間・会社休日・URL自動オープン・
  * AIモデル管理・タグ管理・Outlook同期・保存/キャンセル)を配線する。
- * calendar/tasks/ai-modeの3画面から画面ごとに呼ばれる(それぞれ自身の
+ * 各画面から呼ばれる(それぞれ自身の
  * ⚙設定ボタンをtriggerRootで指定)が、ダイアログ本体の実配線は初回呼び出し時
- * のみ行われ、以降はonAfterSave等の差し替えだけが行われる(_wireSettingsDialogCore参照)。
+ * のみ行われる(_wireSettingsDialogCore参照)。
  * store.jsとの循環import回避のため、Storeはimportではなく引数で受け取る。
  * @param {object} Store 呼び出し側でimportした Store モジュール
  * @param {{
  *   getTagMgrSeedDate: () => Date,
- *   onAfterSave: (patch) => void,
+ *   getWeatherLocationOptions: () => Array,
  *   triggerRoot?: ParentNode,
  * }} opts
  */
 export function wireSettingsDialog(settingsDialog, Store, {
   getTagMgrSeedDate,
-  onAfterSave,
   getWeatherLocationOptions,
   triggerRoot = document,
 } = {}) {
@@ -754,7 +751,7 @@ export function wireSettingsDialog(settingsDialog, Store, {
     settingsDialog._wsdCore = _wireSettingsDialogCore(settingsDialog, Store);
   }
   const core = settingsDialog._wsdCore;
-  const config = { getTagMgrSeedDate, onAfterSave, getWeatherLocationOptions };
+  const config = { getTagMgrSeedDate, getWeatherLocationOptions };
 
   const open = (initialPage) => {
     core.state.activeConfig = config;

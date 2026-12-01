@@ -23,6 +23,7 @@ use crate::repositories as repo;
 pub struct AppState {
     pub os_locale: String,
     pub conn: Arc<Mutex<Connection>>,
+    pub notify: crate::data_changes::Notifier,
     /// 静的配信のroot(`renderer/`)。配下の`assets/`を静的配信する。
     pub static_root: PathBuf,
     /// AIモードのチャットごとのMCPセッションと、そこで出された予定の提案。
@@ -36,7 +37,20 @@ pub struct AppState {
 }
 
 pub const API_TOKEN_HEADER: &str = "x-tcplus-token";
-tokio::task_local! { static REQUEST_LOCALE: String; }
+tokio::task_local! {
+    static REQUEST_LOCALE: String;
+    static CALLER_APPLIES_UPDATE: bool;
+}
+
+impl AppState {
+    fn record_client_write<T>(&self, db: &Connection, write: impl FnOnce() -> T) -> T {
+        if CALLER_APPLIES_UPDATE.try_with(|value| *value).unwrap_or(false) {
+            write()
+        } else {
+            self.notify.record(db, write)
+        }
+    }
+}
 
 /// `Host` の値(`host[:port]`)がループバックかを判定する。DNSリバインディング対策。
 fn is_loopback_authority(value: &str) -> bool {
@@ -108,7 +122,10 @@ async fn request_guard(State(state): State<AppState>, request: Request, next: Ne
         let settings = repo::settings_get(&conn).ok().flatten().unwrap_or(Value::Null);
         crate::locale::effective_locale(&settings,&state.os_locale).to_string()
     };
-    REQUEST_LOCALE.scope(locale,next.run(request)).await
+    // The Store applies its own successful write responses. The hint only suppresses
+    // that echo; authorization and the native Outlook workers use their usual gates.
+    let caller_applies = headers.get("x-tcplus-local-update").is_some_and(|value| value == "1");
+    REQUEST_LOCALE.scope(locale, CALLER_APPLIES_UPDATE.scope(caller_applies, next.run(request))).await
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -245,7 +262,7 @@ async fn tasks_create(State(state): State<AppState>, body: Bytes) -> Response {
         Err(response) => return *response,
     };
     let conn = lock_conn(&state);
-    match repo::tasks_insert(&conn, input) {
+    match state.record_client_write(&conn, || repo::tasks_insert(&conn, input)) {
         Ok(row) => json_created(row),
         Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -262,7 +279,7 @@ async fn tasks_update(
     };
     let conn = lock_conn(&state);
     let expected = input.expected_updated_at.clone();
-    match repo::tasks_update_guarded(&conn, &id, expected.as_deref(), input) {
+    match state.record_client_write(&conn, || repo::tasks_update_guarded(&conn, &id, expected.as_deref(), input)) {
         Ok(repo::GuardedTaskResult::Applied(row)) => json_ok(row),
         Ok(repo::GuardedTaskResult::NotFound) => json_err(StatusCode::NOT_FOUND, "Task not found"),
         Ok(repo::GuardedTaskResult::Conflict) => json_err(
@@ -287,7 +304,7 @@ async fn tasks_batch(State(state): State<AppState>, body: Bytes) -> Response {
         Err(response) => return *response,
     };
     let conn = lock_conn(&state);
-    match repo::tasks_batch(&conn, input) {
+    match state.record_client_write(&conn, || repo::tasks_batch(&conn, input)) {
         Ok(rows) => json_ok(rows),
         Err(repo::TaskBatchError::Invalid(message)) => json_err(StatusCode::BAD_REQUEST, message),
         Err(repo::TaskBatchError::Conflict(message)) => json_err(StatusCode::CONFLICT, message),
@@ -310,13 +327,13 @@ async fn tasks_expand_recurrence(
         return json_err(StatusCode::BAD_REQUEST, "繰り返し予定は5000件までです");
     }
     let conn = lock_conn(&state);
-    match repo::tasks_update_with_occurrences(
+    match state.record_client_write(&conn, || repo::tasks_update_with_occurrences(
         &conn,
         &id,
         &input.expected_updated_at,
         input.task,
         input.occurrences,
-    ) {
+    )) {
         Ok(repo::RecurringTaskUpdateResult::Updated(rows)) => json_ok(rows),
         Ok(repo::RecurringTaskUpdateResult::NotFound) => {
             json_err(StatusCode::NOT_FOUND, "Task not found")
@@ -341,7 +358,7 @@ async fn tasks_delete(
     Query(query): Query<TaskDeleteQuery>,
 ) -> Response {
     let conn = lock_conn(&state);
-    match repo::tasks_remove_guarded(&conn, &id, query.expected_updated_at.as_deref()) {
+    match state.record_client_write(&conn, || repo::tasks_remove_guarded(&conn, &id, query.expected_updated_at.as_deref())) {
         Ok(repo::GuardedTaskResult::Applied(())) => no_content(),
         Ok(repo::GuardedTaskResult::NotFound) => json_err(StatusCode::NOT_FOUND, "Task not found"),
         Ok(repo::GuardedTaskResult::Conflict) => json_err(
@@ -400,7 +417,7 @@ async fn tags_delete(State(state): State<AppState>, Path(id): Path<String>) -> R
         Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
     let fallback_id = remaining.first().map(|t| t.id.as_str()).unwrap_or("");
-    if let Err(err) = repo::tags_remove(&conn, &id, fallback_id) {
+    if let Err(err) = state.record_client_write(&conn, || repo::tags_remove(&conn, &id, fallback_id)) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
     }
     no_content()
@@ -423,7 +440,7 @@ async fn settings_put(State(state): State<AppState>, body: Bytes) -> Response {
         Err(response) => return *response,
     };
     let conn = lock_conn(&state);
-    match repo::settings_set(&conn, &value) {
+    match state.record_client_write(&conn, || repo::settings_set(&conn, &value)) {
         Ok(()) => json_ok(value),
         Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -569,8 +586,8 @@ async fn runtime_info(State(state): State<AppState>) -> Response {
 /// Outlookの予定を取得し、タスクへ自動同期する。
 /// Outlook COM呼び出しは`outlook::fetch_events`内の専用ワーカースレッドで行い、
 /// このasyncハンドラ自体はブロックしない。
-async fn outlook_auto_sync(State(state): State<AppState>) -> Response {
-    outlook_sync(state, json!({"mode":"now"})).await
+pub async fn outlook_auto_sync(State(state): State<AppState>) -> Response {
+    outlook_sync(state, json!({"mode":"now"}), true).await
 }
 
 #[derive(serde::Deserialize)]
@@ -599,7 +616,8 @@ async fn outlook_job_list(
 }
 
 async fn outlook_job_retry(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match crate::outlook_jobs::retry(&lock_conn(&state),&id) {
+    let conn = lock_conn(&state);
+    match state.record_client_write(&conn, || crate::outlook_jobs::retry(&conn, &id)) {
         Ok(0) => json_err(StatusCode::CONFLICT,"Outlook operation is not in a failed state"),
         Ok(_) => json_ok(json!({"queued":true})),
         Err(error) => json_err(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()),
@@ -607,7 +625,8 @@ async fn outlook_job_retry(State(state): State<AppState>, Path(id): Path<String>
 }
 
 async fn outlook_series_edit(State(state):State<AppState>,Path(id):Path<String>,axum::Json(body):axum::Json<Value>)->Response{
-    match crate::outlook::series_store::enqueue(&lock_conn(&state),&id,body){
+    let conn = lock_conn(&state);
+    match state.record_client_write(&conn, || crate::outlook::series_store::enqueue(&conn, &id, body)) {
         Ok(rows)=>json_ok(json!(rows)),
         Err(error)=>json_err(StatusCode::CONFLICT,error),
     }
@@ -623,7 +642,7 @@ async fn outlook_calendars() -> Response {
 
 async fn outlook_fetch(State(state): State<AppState>, body: Bytes) -> Response {
     let request: Value = match parse_body(&body) { Ok(value) => value, Err(response) => return *response };
-    outlook_sync(state, request).await
+    outlook_sync(state, request, false).await
 }
 
 async fn outlook_legacy_source(State(state):State<AppState>,body:Bytes)->Response {
@@ -631,7 +650,7 @@ async fn outlook_legacy_source(State(state):State<AppState>,body:Bytes)->Respons
     struct Request {calendar:String,tasks:Vec<crate::outlook::reconcile::legacy::Selection>}
     let request:Request=match parse_body(&body){Ok(value)=>value,Err(response)=>return *response};
     let conn=lock_conn(&state);
-    match crate::outlook::reconcile::legacy::confirm_source(&conn,&request.calendar,&request.tasks){
+    match state.record_client_write(&conn, || crate::outlook::reconcile::legacy::confirm_source(&conn, &request.calendar, &request.tasks)) {
         Ok(updated)=>json_ok(json!({"updated":updated})),
         Err(rusqlite::Error::QueryReturnedNoRows)=>json_err(StatusCode::CONFLICT,"予定が変更されたため、再度取得して確認してください"),
         Err(rusqlite::Error::InvalidParameterName(message))=>json_err(StatusCode::BAD_REQUEST,message),
@@ -639,15 +658,15 @@ async fn outlook_legacy_source(State(state):State<AppState>,body:Bytes)->Respons
     }
 }
 
-async fn outlook_sync(state: AppState, request: Value) -> Response {
-    let settings = {
-        let conn = lock_conn(&state);
-        match repo::settings_get(&conn) {
-            Ok(v) => v.unwrap_or_else(|| json!({})),
-            Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        }
+async fn outlook_sync(state: AppState, request: Value, automatic: bool) -> Response {
+    let (settings, generation) = match crate::data_changes::capture_import_settings(&lock_conn(&state), automatic) {
+        Ok(config) => config,
+        Err(error) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
 
+    if automatic && crate::data_changes::import_interval(&settings).is_none() {
+        return json_ok(json!({"success":true, "disabled":true}));
+    }
     let calendar_name = settings
         .get("outlookSyncCalendarName")
         .and_then(|v| v.as_str())
@@ -680,14 +699,32 @@ async fn outlook_sync(state: AppState, request: Value) -> Response {
             _=>return json_err(StatusCode::INTERNAL_SERVER_ERROR,"同期前の状態を保存できません"),
         }
     };
-    let snapshot = match crate::outlook::fetch_reconcile(calendar_name, range,tracked,legacy).await {
+    let automatic_import = generation.map(|generation| crate::outlook::AutomaticImport {
+        conn: state.conn.clone(), generation,
+    });
+    let snapshot = match crate::outlook::fetch_reconcile(calendar_name, range, tracked, legacy, automatic_import).await {
         Ok(snapshot) => snapshot,
         Err(message) => return json_err(StatusCode::SERVICE_UNAVAILABLE, message),
     };
 
-    let conn = lock_conn(&state);
-    match crate::outlook::reconcile::synchronize(&conn,&snapshot,&tag_id,revision) {
-        Ok(result)=>json_ok(result),
+    apply_outlook_snapshot(&state, &snapshot, &tag_id, revision, generation)
+}
+
+fn apply_outlook_snapshot(
+    state: &AppState, snapshot: &crate::outlook::OutlookSnapshot, tag_id: &str, revision: i64, generation: Option<i64>,
+) -> Response {
+    let conn = lock_conn(state);
+    let result = state.notify.record(&conn, || match generation {
+        Some(_) => crate::outlook::reconcile::synchronize_snapshot(&conn, snapshot, tag_id, revision, generation),
+        None => crate::outlook::reconcile::synchronize(&conn, snapshot, tag_id, revision),
+    });
+    match result {
+        Ok(mut result) => {
+            // A fetch can finish after its dialog closes. Native notices own delivery
+            // even when the HTTP caller can no longer refresh the calendar itself.
+            result["dataChangeNotified"] = json!(state.notify.is_connected());
+            json_ok(result)
+        }
         Err(error)=>json_err(StatusCode::SERVICE_UNAVAILABLE,error.to_string()),
     }
 }
@@ -975,7 +1012,10 @@ async fn backup_restore(State(state): State<AppState>, body: Bytes) -> Response 
     };
     let conn = lock_conn(&state);
     match repo::backup_restore(&conn, &value) {
-        Ok(counts) => json_ok(counts),
+        Ok(counts) => {
+            state.notify.send(crate::data_changes::Changes { tasks: true, jobs: true, settings: true });
+            json_ok(counts)
+        }
         Err(repo::RestoreError::Invalid(message)) => json_err(StatusCode::BAD_REQUEST, message),
         Err(repo::RestoreError::Db(err)) => {
             json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
@@ -1133,7 +1173,11 @@ mod tests {
     async fn outbound_worker_drains_the_startup_queue_and_wakes_for_resume_and_retry() {
         use std::{future::Future, task::{Context, Waker}};
 
-        let (state, _tmp) = test_state();
+        let (mut state, _tmp) = test_state();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        state.notify = crate::data_changes::Notifier::new(move |change| recorded.lock().unwrap().push(change));
+        let (monitor, outbound, _) = crate::data_changes::Monitor::subscribe(&lock_conn(&state)).unwrap();
         set_settings(&state, json!({"outlookWriteEnabled":true}));
         {
             let db = lock_conn(&state);
@@ -1143,9 +1187,12 @@ mod tests {
             db.execute("UPDATE outlook_jobs SET payload='{}' WHERE task_id='a'", []).unwrap();
         }
 
-        let mut worker = std::pin::pin!(crate::outlook_jobs::run_worker(state.clone()));
+        let mut watcher = std::pin::pin!(monitor.run(state.conn.clone(), state.notify.clone()));
+        let mut worker = std::pin::pin!(crate::outlook_jobs::run_worker(state.clone(), outbound));
         let mut drain = || {
-            assert!(worker.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(watcher.as_mut().poll(&mut context).is_pending());
+            assert!(worker.as_mut().poll(&mut context).is_pending());
         };
         let job = || lock_conn(&state).query_row(
             "SELECT status,attempts FROM outlook_jobs WHERE task_id='a'", [],
@@ -1154,6 +1201,7 @@ mod tests {
 
         drain();
         assert_eq!(job(), ("failed".into(), 1));
+        assert!(events.lock().unwrap().iter().any(|change| change.jobs && !change.tasks));
         assert_eq!(crate::outlook_jobs::retry(&lock_conn(&state), "a").unwrap(), 1);
         set_settings(&state, json!({"outlookWriteEnabled":false}));
         drain();
@@ -1190,6 +1238,7 @@ mod tests {
         std::fs::write(tmp.path().join("hello.txt"), b"hi").unwrap();
         let state = AppState {
             os_locale: "ja-JP".into(),
+            notify: Default::default(),
             conn: Arc::new(Mutex::new(conn)),
             static_root: tmp.path().to_path_buf(),
             proposals: Default::default(),
@@ -1701,6 +1750,70 @@ echo {stdout_line}
             serde_json::from_slice(&bytes).unwrap_or(Value::Null)
         };
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn manual_import_notifies_after_commit_even_if_the_caller_closed_the_dialog() {
+        use crate::outlook::{OutlookEvent, OutlookSnapshot, OutlookSyncRange, reconcile::RemoteIdentity};
+
+        let (mut state, _dir) = test_state();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        state.notify = crate::data_changes::Notifier::new(move |change| log.lock().unwrap().push(change));
+        let snapshot = OutlookSnapshot {
+            range: OutlookSyncRange::dates("2026-10-05", "2026-10-05").unwrap(),
+            calendar_ref: "Calendar".into(), observations: vec![], cancelled: vec![],
+            legacy_removed: vec![], warnings: vec![],
+            events: vec![OutlookEvent {
+                title: "Imported".into(), date: "2026-10-05".into(), end_date: None,
+                is_all_day: true, start_time: None, end_time: None, location: String::new(),
+                outlook_series_id: "uid".into(), outlook_occurrence_key: "uid-date".into(),
+                is_recurring: false, recurrence: json!({"type":"none"}), meeting_url: None,
+                outlook_details: json!({}), remote: Some(RemoteIdentity {
+                    calendar: "Calendar".into(), entry_id: "entry".into(), store_id: "store".into(),
+                    series_id: "uid".into(), version: "v1".into(), ..Default::default()
+                }),
+            }],
+        };
+        let revision = || repo::tasks_revision(&lock_conn(&state)).unwrap();
+        // An automatic request already awaiting Outlook must honor OFF/re-enable with a new source.
+        set_settings(&state, json!({"outlookAutoSync":true,"outlookSyncCalendarName":"Calendar"}));
+        let original = crate::data_changes::import_generation(&lock_conn(&state)).unwrap();
+        set_settings(&state, json!({"outlookAutoSync":false}));
+        set_settings(&state, json!({"outlookAutoSync":true,"outlookSyncCalendarName":"Other"}));
+        assert_eq!(apply_outlook_snapshot(&state, &snapshot, "", revision(), Some(original)).status(), StatusCode::OK);
+        assert!(repo::tasks_list(&lock_conn(&state)).unwrap().is_empty());
+        assert!(events.lock().unwrap().is_empty());
+
+        let response = CALLER_APPLIES_UPDATE.scope(true, async {
+            apply_outlook_snapshot(&state, &snapshot, "", revision(), None)
+        }).await;
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["dataChangeNotified"], true);
+        assert_eq!(body["added"], 1);
+        set_settings(&state, json!({"outlookAutoSync":true,"outlookWriteEnabled":false}));
+        let current = crate::data_changes::import_generation(&lock_conn(&state)).unwrap();
+        assert_eq!(apply_outlook_snapshot(&state, &snapshot, "", revision(), Some(current)).status(), StatusCode::OK);
+        assert_eq!(*events.lock().unwrap(), [crate::data_changes::Changes { tasks: true, jobs: true, settings: false }]);
+    }
+
+    #[tokio::test]
+    async fn task_api_notifies_other_clients_once_after_commit_and_skips_the_store_echo() {
+        let (mut state, _dir) = test_state();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        state.notify = crate::data_changes::Notifier::new(move |change| log.lock().unwrap().push(change));
+        let router = build_router(state);
+        let body = json!({"id":"external","date":"2026-10-05"});
+        assert_eq!(send(&router, "POST", "/api/tasks", Some(body.clone())).await.0, StatusCode::CREATED);
+        assert!(send(&router, "POST", "/api/tasks", Some(body)).await.0.is_server_error());
+        let delete = Request::builder().method("DELETE").uri("/api/tasks/external")
+            .header("Host", TEST_HOST).header(API_TOKEN_HEADER, TEST_TOKEN)
+            .header("X-TCPlus-Local-Update", "1").body(Body::empty()).unwrap();
+        assert_eq!(router.oneshot(delete).await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(*events.lock().unwrap(), [
+            crate::data_changes::Changes { tasks: true, ..Default::default() }
+        ]);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ const page=h.page;
 const output=process.env.TCPLUS_OUTLOOK_SCREENSHOTS;
 const shot=async name=>{if(output){fs.mkdirSync(output,{recursive:true});await page.screenshot({path:path.join(output,name+'.png')});}};
 try {
-  await page.route(url => url.pathname === '/api/outlook/jobs', route => route.fulfill({json:{outboundWritesEnabled:false,jobs:[],counts:{pending:0,working:0,failed:0,paused:3,done:0}}}));
+  await page.route(url => url.pathname === '/api/outlook/jobs', route => route.fulfill({json:{outboundWritesEnabled:h.state().settings.outlookWriteEnabled===true,jobs:[],counts:{pending:0,working:0,failed:0,paused:3,done:0}}}));
   await h.boot();
   const calendar=page.locator('[data-view="calendar"]');
   const settings=page.locator('[data-settings-dialog]');
@@ -16,7 +16,7 @@ try {
   await settings.locator('[data-settings-tab="outlook"]').click();
   assert.equal(await settings.locator('[name="outlookWriteEnabled"]').count(),1,'outbound master switch must be available');
   assert.equal(await settings.locator('[name="outlookWriteEnabled"]').isChecked(),false,'missing setting defaults to paused writes');
-  assert.match(await settings.locator('[data-outlook-jobs]').innerText(),/停止中3件/,'paused job count is visible');
+  assert.equal(await settings.locator('[data-outlook-jobs]').innerText(),'Outlookへの送信は停止中です。','the disabled gate shows the sending state');
   await settings.locator('[name="outlookWriteEnabled"]').setChecked(true);
   await settings.locator('[data-settings-cancel]').click();
   assert.equal(h.state().settings.outlookWriteEnabled ?? false,false,'cancel keeps the outbound gate off');
@@ -34,6 +34,7 @@ try {
     await settings.locator('[data-settings-tab="outlook"]').click();
     assert.equal(await settings.locator('[name="outlookWriteDefault"]').isChecked(),enabled);
     assert.equal(await settings.locator('[name="outlookWriteEnabled"]').isChecked(),enabled);
+    if(enabled) await settings.locator('[data-outlook-jobs]').getByText(/停止中3件/).waitFor();
     await settings.locator('[data-settings-cancel]').click();
     await calendar.locator('[data-new-task]').click();
     const toggle=taskDialog.locator('[name="outlookEnabled"]');

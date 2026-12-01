@@ -20,15 +20,20 @@ export function wireLegacySourceReview(dialog, Store, status) {
         items: candidates.map(row => ({ id: row.id, label: row.title, description: row.date })),
         onConfirm: async ids => {
           const chosen = new Set(ids);
-          const response = await fetch('/api/outlook/legacy-source', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          const response = await fetch('/api/outlook/legacy-source', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TCPlus-Local-Update': '1' },
             body: JSON.stringify({ calendar, tasks: candidates.filter(row => chosen.has(row.id)).map(({id, updatedAt}) => ({id, updatedAt})) }) });
           const result = await response.json();
           if (!response.ok) throw Error(result.error || t('outlook.failed'));
         },
       });
-      if (!selected || !dialog.open) return;
+      if (!selected) return;
+      try { await Store.refreshTasks({ afterChange: true }); }
+      catch (error) {
+        document.dispatchEvent(new CustomEvent('tcplus:reconcile-data', { detail: {tasks:true, jobs:true} }));
+        throw error;
+      }
+      if (!dialog.open) return;
       pending = null; button.hidden = true;
-      await Store.refreshTasks();
       status.textContent = t('outlook.legacyConfirmed'); status.className = 'settingsOutlookStatus success';
     } catch (error) { status.textContent = String(error.message ?? error); status.className = 'settingsOutlookStatus error'; }
     finally { running = false; button.disabled = false; }

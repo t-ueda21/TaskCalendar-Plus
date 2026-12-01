@@ -65,8 +65,7 @@ const LOCATION_MAP = new Map(LOCATION_OPTIONS.map((v) => [v.key, v]));
 
 const REFRESH_MS_FUTURE = 6 * 60 * 60 * 1000;
 
-let _cache = {};
-const _loadedLocations = new Set();
+const _locationCaches = new Map();
 
 function _resolveLocation(locationKey) {
   const key = String(locationKey ?? "").trim();
@@ -79,14 +78,6 @@ function _currentLocation() {
   return _resolveLocation(key);
 }
 
-function _cacheBucket(locationKey) {
-  const key = String(locationKey ?? DEFAULT_LOCATION_KEY);
-  if (!_cache[key] || typeof _cache[key] !== "object" || Array.isArray(_cache[key])) {
-    _cache[key] = {};
-  }
-  return _cache[key];
-}
-
 function _normalizeDateKey(value) {
   const raw = String(value ?? "").trim();
   return _isDateKey(raw) ? raw : "";
@@ -96,28 +87,17 @@ function _todayKey() {
   return formatDateKey(new Date());
 }
 
-function _isPast(dateKey) {
-  return dateKey < _todayKey();
-}
-
-async function _ensureLocationLoaded(locationKey) {
-  const key = String(locationKey ?? DEFAULT_LOCATION_KEY);
-  if (_loadedLocations.has(key)) return;
-  _loadedLocations.add(key);
+async function _loadLocationCache(locationKey) {
+  let records = {};
   try {
-    const remote = await Store.getWeatherCache(key);
+    const remote = await Store.getWeatherCache(locationKey);
     if (remote && typeof remote === "object" && !Array.isArray(remote)) {
-      _cache[key] = { ..._cacheBucket(key), ...remote };
+      records = remote;
     }
   } catch (e) {
     console.warn("[weather] キャッシュの読み込みに失敗しました:", e);
   }
-}
-
-function _saveCache(locationKey) {
-  const key = String(locationKey ?? DEFAULT_LOCATION_KEY);
-  Store.putWeatherCache(key, _cacheBucket(key))
-    .catch((e) => console.warn("[weather] キャッシュの保存に失敗しました:", e));
+  return { records, pending: new Map() };
 }
 
 function _weatherInfoByCode(code) {
@@ -142,8 +122,7 @@ function _toNumberOrNull(value) {
   return Number.isFinite(n) ? n : null;
 }
 
-function _buildRecord(dateKey, weatherCode, tempMaxC, tempMinC) {
-  const location = _currentLocation();
+function _buildRecord(dateKey, weatherCode, tempMaxC, tempMinC, location) {
   const info = _weatherInfoByCode(weatherCode);
   const max = _toNumberOrNull(tempMaxC);
   const min = _toNumberOrNull(tempMinC);
@@ -161,9 +140,9 @@ function _buildRecord(dateKey, weatherCode, tempMaxC, tempMinC) {
   };
 }
 
-function _recordNeedsRefresh(record, dateKey) {
+function _recordNeedsRefresh(record, dateKey, today) {
   if (!record || typeof record !== "object") return true;
-  if (_isPast(dateKey)) return false;
+  if (dateKey < today) return false;
 
   const updatedAt = Date.parse(String(record.updatedAt ?? ""));
   if (!Number.isFinite(updatedAt)) return true;
@@ -184,14 +163,7 @@ function _buildDateKeys(startDateKey, endDateKey) {
   return keys;
 }
 
-function _segmentBounds(keys, predicate) {
-  const hit = keys.filter((dateKey) => predicate(dateKey));
-  if (hit.length === 0) return null;
-  return { start: hit[0], end: hit[hit.length - 1] };
-}
-
-async function _fetchDailyRange(startDateKey, endDateKey, { useArchive }) {
-  const location = _currentLocation();
+async function _fetchDailyRange(startDateKey, endDateKey, { location, useArchive }) {
   const endpoint = useArchive
     ? "https://archive-api.open-meteo.com/v1/archive"
     : "https://api.open-meteo.com/v1/forecast";
@@ -218,9 +190,27 @@ async function _fetchDailyRange(startDateKey, endDateKey, { useArchive }) {
   for (let i = 0; i < dates.length; i += 1) {
     const key = _normalizeDateKey(dates[i]);
     if (!key) continue;
-    rows[key] = _buildRecord(key, codes[i], maxs[i], mins[i]);
+    rows[key] = _buildRecord(key, codes[i], maxs[i], mins[i], location);
   }
   return rows;
+}
+
+async function _fetchMissingRanges(location, ranges, today, records) {
+  const updates = {};
+  await Promise.all(ranges.map(async (dates) => {
+    const useArchive = dates[0] < today;
+    try {
+      const rows = await _fetchDailyRange(dates[0], dates.at(-1), { location, useArchive });
+      Object.assign(updates, rows);
+    } catch (e) {
+      console.warn(`[weather] ${useArchive ? "archive" : "forecast"} fetch failed:`, e);
+    }
+  }));
+  if (Object.keys(updates).length) {
+    Object.assign(records, updates);
+    Store.putWeatherCache(location.key, records)
+      .catch((e) => console.warn("[weather] キャッシュの保存に失敗しました:", e));
+  }
 }
 
 async function _fillMissingRange(startDateKey, endDateKey, { force = false } = {}) {
@@ -229,48 +219,41 @@ async function _fillMissingRange(startDateKey, endDateKey, { force = false } = {
   if (!start || !end) return {};
 
   const location = _currentLocation();
-  const locationKey = String(location.key ?? DEFAULT_LOCATION_KEY);
-
   const left = start <= end ? start : end;
   const right = start <= end ? end : start;
-
-  await _ensureLocationLoaded(locationKey);
-  const cache = _cacheBucket(locationKey);
   const keys = _buildDateKeys(left, right);
-  if (keys.length === 0) return {};
-
-  const needs = keys.filter((dateKey) => force || _recordNeedsRefresh(cache[dateKey], dateKey));
-  if (needs.length === 0) {
-    return Object.fromEntries(keys.map((k) => [k, cache[k] ?? null]));
+  if (!_locationCaches.has(location.key)) {
+    _locationCaches.set(location.key, _loadLocationCache(location.key));
   }
-
-  const pastBounds = _segmentBounds(needs, (dateKey) => _isPast(dateKey));
-  const futureBounds = _segmentBounds(needs, (dateKey) => !_isPast(dateKey));
-
-  try {
-    if (pastBounds) {
-      const rows = await _fetchDailyRange(pastBounds.start, pastBounds.end, { useArchive: true });
-      Object.entries(rows).forEach(([dateKey, record]) => {
-        cache[dateKey] = record;
-      });
+  const { records, pending } = await _locationCaches.get(location.key);
+  const today = _todayKey();
+  const requests = new Set();
+  const ranges = [];
+  let range;
+  for (const dateKey of keys) {
+    const active = pending.get(dateKey);
+    if (active || (!force && !_recordNeedsRefresh(records[dateKey], dateKey, today))) {
+      if (active) requests.add(active);
+      range = null;
+      continue;
     }
-  } catch (e) {
-    console.warn("[weather] archive fetch failed:", e);
-  }
-
-  try {
-    if (futureBounds) {
-      const rows = await _fetchDailyRange(futureBounds.start, futureBounds.end, { useArchive: false });
-      Object.entries(rows).forEach(([dateKey, record]) => {
-        cache[dateKey] = record;
-      });
+    if (!range || dateKey === today) {
+      range = [];
+      ranges.push(range);
     }
-  } catch (e) {
-    console.warn("[weather] forecast fetch failed:", e);
+    range.push(dateKey);
   }
 
-  _saveCache(locationKey);
-  return Object.fromEntries(keys.map((k) => [k, cache[k] ?? null]));
+  if (ranges.length) {
+    const dates = ranges.flat();
+    const request = _fetchMissingRanges(location, ranges, today, records)
+      .finally(() => dates.forEach(date => pending.delete(date)));
+    dates.forEach(date => pending.set(date, request));
+    requests.add(request);
+  }
+
+  await Promise.all(requests);
+  return Object.fromEntries(keys.map((k) => [k, records[k] ?? null]));
 }
 
 export function getWeatherLocationOptions() {

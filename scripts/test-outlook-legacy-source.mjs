@@ -3,9 +3,9 @@ import {openHarness} from './refactor-20261008-harness.mjs';
 const h=await openHarness();const p=h.page;p.setDefaultTimeout(7000);
 const source='outlook-folder:'+JSON.stringify({entryId:'folder',storeId:'store',label:'Work / Calendar'});
 const candidates=[{id:'old-a',title:'Old meeting <b>not HTML</b>',date:'2026-10-07',updatedAt:'r1'},{id:'old-b',title:'Another calendar',date:'2026-10-06',updatedAt:'r2'}];
-const writes=[];let fail=false;
+const writes=[];let fail=false,localUpdate;
 await p.route('**/api/outlook/fetch',r=>r.fulfill({json:{success:true,added:0,updated:0,deleted:0,legacyCandidates:candidates,calendarRef:source}}));
-await p.route('**/api/outlook/legacy-source',r=>{writes.push(r.request().postDataJSON());return r.fulfill(fail?{status:409,json:{error:'Task changed; refresh first'}}:{json:{updated:1}});});
+await p.route('**/api/outlook/legacy-source',r=>{writes.push(r.request().postDataJSON());localUpdate=r.request().headers()['x-tcplus-local-update'];return r.fulfill(fail?{status:409,json:{error:'Task changed; refresh first'}}:{json:{updated:1}});});
 try{
  await h.boot();await p.locator('[data-view="calendar"] [data-settings-btn]').click();
  await p.locator('[data-settings-tab="outlook"]').click();await p.locator('[data-sync-outlook-btn]').click();
@@ -23,6 +23,7 @@ try{
  assert.equal(await p.locator('[data-app-dialog-item="old-a"]').isChecked(),true);
  fail=false;await p.locator('[data-app-dialog-confirm]').click();await p.locator('[data-app-dialog]').waitFor({state:'hidden'});
  assert.deepEqual(writes.at(-1),{calendar:source,tasks:[{id:'old-a',updatedAt:'r1'}]});
+ assert.equal(localUpdate,'1','the confirmed selection will be applied by this window');
  assert.equal(h.state().tasks.length,6,'source confirmation does not itself remove tasks');
  assert.deepEqual(h.pageErrors,[]);
  console.log('PASS: source recovery, explicit selection, cancellation, text safety, failed retry and exact task scope');

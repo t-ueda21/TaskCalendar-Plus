@@ -477,17 +477,22 @@ export function init(rootEl) {
 
   Store.subscribe("tasks", _renderSideSummaries);
   Store.subscribe("tags", _renderSideSummaries);
-  Store.subscribe("settings", () => {
-    _settings = Store.getSettings();
-    if (_root.hidden) return;
-    _renderModelStatus();
-    _renderInputMode();
-    _renderSideSummaries(); // タグ管理(月ごとのタグ順)の変更を反映
-    // 会話の無い日は、AIの設定状態に合わせて案内文(使い方/設定方法)を出し直す。
-    if (!_busy && !Store.getAiChatHistory(_activeDateKey).length) _renderChatHistory();
-  });
 
   _setActiveDate(formatDateKey(getInitialViewDate()));
+}
+
+export function applySettings(nextSettings, languageChanged) {
+  _settings = nextSettings;
+  if (_root.hidden) return;
+  _renderModelStatus();
+  _renderInputMode();
+  if (languageChanged) {
+    _setActiveDate(_activeDateKey);
+    return;
+  }
+  _renderSideSummaries(); // タグ管理(月ごとのタグ順)の変更を反映
+  // 会話の無い日は、AIの設定状態に合わせて案内文(使い方/設定方法)を出し直す。
+  if (!_busy && !Store.getAiChatHistory(_activeDateKey).length) _renderChatHistory();
 }
 
 // SPAシェルでタブを再訪したとき、他のタブで選んだ日付を拾い直す(init は初回だけ呼ばれる)。

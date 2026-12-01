@@ -588,6 +588,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn, "2026-09").unwrap();
         AppState {
+            notify: Default::default(),
             os_locale: "ja-JP".into(),
             conn: Arc::new(Mutex::new(conn)),
             static_root: Default::default(),
