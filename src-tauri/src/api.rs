@@ -714,9 +714,8 @@ fn apply_outlook_snapshot(
     state: &AppState, snapshot: &crate::outlook::OutlookSnapshot, tag_id: &str, revision: i64, generation: Option<i64>,
 ) -> Response {
     let conn = lock_conn(state);
-    let result = state.notify.record(&conn, || match generation {
-        Some(_) => crate::outlook::reconcile::synchronize_snapshot(&conn, snapshot, tag_id, revision, generation),
-        None => crate::outlook::reconcile::synchronize(&conn, snapshot, tag_id, revision),
+    let result = state.notify.record(&conn, || {
+        crate::outlook::reconcile::synchronize_snapshot(&conn, snapshot, tag_id, revision, generation)
     });
     match result {
         Ok(mut result) => {

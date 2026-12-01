@@ -780,6 +780,8 @@ pub(super) fn observe(
 pub fn same_calendar(a: &str, b: &str) -> bool {
     calendars::same_calendar(a, b)
 }
+
+#[cfg(test)]
 pub fn synchronize(
     conn: &Connection, snapshot: &OutlookSnapshot, tag: &str, expected_revision: i64,
 ) -> rusqlite::Result<Value> {

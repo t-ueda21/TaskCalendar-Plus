@@ -1,9 +1,13 @@
 //! Observe committed changes on the shared connection and reconcile other SQLite writers.
+mod import_schedule;
+
+pub use import_schedule::{
+    ImportSchedule, capture_import_settings, import_generation, import_interval, run_imports,
+};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -29,15 +33,17 @@ struct Revisions {
 }
 
 impl Revisions {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            tasks: row.get(0)?,
+            jobs: row.get(1)?,
+            settings: row.get(2)?,
+        })
+    }
+
     fn read(db: &Connection) -> rusqlite::Result<Self> {
         db.prepare_cached("SELECT revision, jobs, settings FROM task_revision WHERE id=1")?
-            .query_row([], |row| {
-                Ok(Self {
-                    tasks: row.get(0)?,
-                    jobs: row.get(1)?,
-                    settings: row.get(2)?,
-                })
-            })
+            .query_row([], Self::from_row)
     }
 
     fn external(db: &Connection) -> rusqlite::Result<Self> {
@@ -45,13 +51,7 @@ impl Revisions {
             "SELECT revision-local.tasks, r.jobs-local.jobs, r.settings-local.settings
              FROM main.task_revision r, temp.local_changes local WHERE r.id=1 AND local.id=1",
         )?
-        .query_row([], |row| {
-            Ok(Self {
-                tasks: row.get(0)?,
-                jobs: row.get(1)?,
-                settings: row.get(2)?,
-            })
-        })
+        .query_row([], Self::from_row)
     }
 
     fn since(self, earlier: Self) -> Changes {
@@ -99,60 +99,41 @@ impl Notifier {
     }
 }
 
-pub fn import_interval(settings: &Value) -> Option<Duration> {
-    if settings.get("outlookAutoSync").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    let minutes = settings
-        .get("outlookAutoSyncIntervalMin")
-        .and_then(Value::as_f64)
-        .unwrap_or(10.0)
-        .max(1.0) as u64;
-    Some(Duration::from_secs(minutes.saturating_mul(60)))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ImportSchedule {
-    interval: Duration,
-    activation: i64,
-}
-
-pub fn import_generation(db: &Connection) -> rusqlite::Result<i64> {
-    db.prepare_cached("SELECT import_generation FROM task_revision WHERE id=1")?
-        .query_row([], |row| row.get(0))
-}
-
-pub fn capture_import_settings(
-    db: &Connection,
-    automatic: bool,
-) -> rusqlite::Result<(Value, Option<i64>)> {
-    let tx = db.unchecked_transaction()?;
-    let settings = crate::repositories::settings_get(&tx)?.unwrap_or(Value::Null);
-    let generation = automatic.then(|| import_generation(&tx)).transpose()?;
-    tx.commit()?;
-    Ok((settings, generation))
-}
-
 fn outlook_settings(db: &Connection) -> rusqlite::Result<(bool, Option<ImportSchedule>)> {
     let settings = crate::repositories::settings_get(db)?.unwrap_or(Value::Null);
     Ok((
         settings.get("outlookWriteEnabled").and_then(Value::as_bool) == Some(true),
-        import_interval(&settings)
-            .map(|interval| {
-                db.prepare_cached("SELECT import_activation FROM task_revision WHERE id=1")?
-                    .query_row([], |row| {
-                        Ok(ImportSchedule {
-                            interval,
-                            activation: row.get(0)?,
-                        })
-                    })
-            })
-            .transpose()?,
+        ImportSchedule::from_settings(db, &settings)?,
     ))
 }
 
 fn external_version(db: &Connection) -> rusqlite::Result<i64> {
     db.pragma_query_value(None, "data_version", |row| row.get(0))
+}
+
+fn listen_for_commits(
+    db: &Connection,
+    queue_enabled: Arc<AtomicBool>,
+) -> rusqlite::Result<watch::Receiver<()>> {
+    let (committed, local) = watch::channel(());
+    let dirty = Arc::new(AtomicBool::new(false));
+    let changed = dirty.clone();
+    db.update_hook(Some(move |_, _: &str, table: &str, _| {
+        if table == "settings"
+            || (table == "task_revision" && queue_enabled.load(Ordering::Relaxed))
+        {
+            changed.store(true, Ordering::Relaxed);
+        }
+    }))?;
+    let rolled_back = dirty.clone();
+    db.rollback_hook(Some(move || rolled_back.store(false, Ordering::Relaxed)))?;
+    db.commit_hook(Some(move || {
+        if dirty.swap(false, Ordering::Relaxed) {
+            committed.send_replace(());
+        }
+        false
+    }))?;
+    Ok(local)
 }
 
 pub struct Monitor {
@@ -193,26 +174,7 @@ impl Monitor {
         tx.commit()?;
 
         let queue_enabled = Arc::new(AtomicBool::new(outbound));
-        let watch_queue = queue_enabled.clone();
-        let (committed, local) = watch::channel(());
-        let dirty = Arc::new(AtomicBool::new(false));
-        let changed = dirty.clone();
-        db.update_hook(Some(move |_, _: &str, table: &str, _| {
-            if table == "settings"
-                || (table == "task_revision" && watch_queue.load(Ordering::Relaxed))
-            {
-                changed.store(true, Ordering::Relaxed);
-            }
-        }))?;
-        let rolled_back = dirty.clone();
-        db.rollback_hook(Some(move || rolled_back.store(false, Ordering::Relaxed)))?;
-        db.commit_hook(Some(move || {
-            if dirty.swap(false, Ordering::Relaxed) {
-                committed.send_replace(());
-            }
-            false
-        }))?;
-
+        let local = listen_for_commits(db, queue_enabled.clone())?;
         let (writes, queue) = watch::channel(outbound);
         let (imports, schedule) = watch::channel(interval);
         Ok((
@@ -302,40 +264,6 @@ impl Monitor {
             if let Err(error) = result {
                 eprintln!("[database changes] {error}");
             }
-        }
-    }
-}
-
-pub async fn run_imports<F, Fut>(
-    mut schedule: watch::Receiver<Option<ImportSchedule>>,
-    mut fetch: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ()>,
-{
-    let mut last_activation = None;
-    loop {
-        let interval = *schedule.borrow_and_update();
-        match interval {
-            None => last_activation = None,
-            Some(config) if last_activation != Some(config.activation) => {
-                last_activation = Some(config.activation);
-                fetch().await;
-                continue;
-            }
-            Some(config) => {
-                tokio::select! {
-                    biased;
-                    changed = schedule.changed() => {
-                        if changed.is_err() { return; }
-                    }
-                    _ = tokio::time::sleep(config.interval) => fetch().await,
-                }
-                continue;
-            }
-        }
-        if schedule.changed().await.is_err() {
-            return;
         }
     }
 }

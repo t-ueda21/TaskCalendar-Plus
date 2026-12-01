@@ -1,10 +1,7 @@
 import { t } from './i18n.js';
 import { chooseAppItems } from './app-dialogs.js';
 import { calendarSelectionLabel } from './outlook-calendar-picker.js';
-
-function reconcileConfirmation() {
-  document.dispatchEvent(new CustomEvent('tcplus:reconcile-data', { detail: { tasks: true, jobs: true } }));
-}
+import { LOCAL_UPDATE_HEADERS, requestDataRefresh } from './native-changes.js';
 
 export function wireLegacySourceReview(dialog, Store, status) {
   const button = document.createElement('button');
@@ -25,12 +22,12 @@ export function wireLegacySourceReview(dialog, Store, status) {
         onConfirm: async ids => {
           const chosen = new Set(ids);
           try {
-            const response = await fetch('/api/outlook/legacy-source', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TCPlus-Local-Update': '1' },
+            const response = await fetch('/api/outlook/legacy-source', { method: 'POST', headers: { 'Content-Type': 'application/json', ...LOCAL_UPDATE_HEADERS },
               body: JSON.stringify({ calendar, tasks: candidates.filter(row => chosen.has(row.id)).map(({id, updatedAt}) => ({id, updatedAt})) }) });
             const result = await response.json();
             if (!response.ok) throw Error(result.error || t('outlook.failed'));
           } catch (error) {
-            reconcileConfirmation();
+            requestDataRefresh({ tasks: true, jobs: true });
             throw error;
           }
         },
@@ -38,7 +35,7 @@ export function wireLegacySourceReview(dialog, Store, status) {
       if (!selected) return;
       try { await Store.refreshTasks({ afterChange: true }); }
       catch (error) {
-        reconcileConfirmation();
+        requestDataRefresh({ tasks: true, jobs: true });
         throw error;
       }
       if (!dialog.open) return;

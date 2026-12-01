@@ -1,4 +1,5 @@
 import { DEFAULT_SETTINGS, _normalizeSettings, _normalizeMonthTagOrders, _cloneCompanyHolidayEntries } from './settings-model.js';
+import { LOCAL_UPDATE_HEADERS, requestDataRefresh } from './native-changes.js';
 export { AI_PROVIDER_LABELS } from './settings-model.js';
 import { expandNativeDates } from "./native-recurrence-dates.js";
 import { normalizeNativeRule } from "./native-recurrence.js";
@@ -294,11 +295,11 @@ function _backfillRecurrenceGroupIds(tasks) {
 }
 
 async function _reloadFromSource(channel = "all") {
-  if (channel === "tasks") return _refreshTaskSnapshot();
+  if (channel === "tasks") return refreshTasks();
   if (_syncReloading) return;
   _syncReloading = true;
   try {
-    if (channel === "all") await _refreshTaskSnapshot();
+    if (channel === "all") await refreshTasks();
     if (channel === "all" || channel === "tags") {
       const tags = await _api.get("/tags");
       _tags = Array.isArray(tags) ? tags.filter(validateTag) : [];
@@ -316,16 +317,11 @@ async function _reloadFromSource(channel = "all") {
 }
 
 // ── API ヘルパー ──────────────────────────────────────
-function requestDataRefresh(detail) {
-  globalThis.document?.dispatchEvent?.(new CustomEvent('tcplus:reconcile-data', { detail }));
-}
-
 const _api = {
   async _request(path, options = {}) {
-    // This Store applies its own successful writes. Other API clients rely on the native notice.
     const writing = options.method && options.method !== 'GET';
     if (writing) {
-      options.headers = { ...options.headers, 'X-TCPlus-Local-Update': '1' };
+      options.headers = { ...options.headers, ...LOCAL_UPDATE_HEADERS };
     }
     try {
       const res = await fetch(`/api${path}`, options);
@@ -410,8 +406,9 @@ async function _readTaskSnapshot(etag = null) {
   return { tasks, etag: res.headers?.get('ETag') ?? null, unchanged: false };
 }
 
-function _refreshTaskSnapshot({ afterChange = false } = {}) {
-  if (afterChange) _taskReadInvalidated = true;
+// True when subscribers received a new snapshot. A committed change invalidates an older in-flight read.
+function refreshTasks(options) {
+  if (options !== undefined && options.afterChange) _taskReadInvalidated = true;
   if (_taskRefreshPromise) return _taskRefreshPromise;
   _taskRefreshPromise = (async () => {
     // 読み込み中にローカル保存が完了したら古い応答を捨て、保存後の状態を取り直す。
@@ -439,7 +436,7 @@ async function _commitTaskMutation(generation, apply, changedTasks) {
     // 保存応答より先に再取得や別の保存が完了した場合、古い配列へ追加・上書きしない。
     _taskEtag = null;
     _invalidateTaskIndex();
-    await _refreshTaskSnapshot();
+    await refreshTasks();
   } else {
     apply();
     publish('tasks', _tasks, changedTasks);
@@ -1442,11 +1439,6 @@ async function init() {
     console.error("[store] strict SQLite runtime initialization failed:", e);
     throw _strictApiError(translate('ui.8359a92fa3'), e);
   }
-}
-
-// True when subscribers received a new snapshot. A committed change invalidates an older in-flight read.
-function refreshTasks(options) {
-  return _refreshTaskSnapshot(options);
 }
 
 // ── Public API ────────────────────────────────────────

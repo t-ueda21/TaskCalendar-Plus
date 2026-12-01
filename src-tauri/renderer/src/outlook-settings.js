@@ -1,7 +1,7 @@
 import { formatDateKey } from './ui-utils.js';
 import { t as translate } from './i18n.js';
 import { wireLegacySourceReview } from './outlook-legacy-source.js';
-import { nativeChangesConnected } from './native-changes.js';
+import { nativeChangesConnected, requestDataRefresh } from './native-changes.js';
 
 export function rangePreset(kind, selected = new Date(), now = new Date()) {
   const date = kind === 'view' ? new Date(selected) : new Date(now);
@@ -19,7 +19,7 @@ async function refreshImportedTasks(Store) {
       document.dispatchEvent(new Event('tcplus:refresh-outlook-jobs'));
     }
   } catch (error) {
-    document.dispatchEvent(new CustomEvent('tcplus:reconcile-data', { detail: { tasks: true, jobs: true } }));
+    requestDataRefresh({ tasks: true, jobs: true });
     throw error;
   }
 }

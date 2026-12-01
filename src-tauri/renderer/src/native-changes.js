@@ -1,5 +1,13 @@
 export let nativeChangesConnected = false;
 
+// The caller applies the saved state. Other clients receive the normal native notification.
+export const LOCAL_UPDATE_HEADERS = Object.freeze({ 'X-TCPlus-Local-Update': '1' });
+const RECONCILE_EVENT = 'tcplus:reconcile-data';
+
+export function requestDataRefresh(detail) {
+  globalThis.document?.dispatchEvent?.(new CustomEvent(RECONCILE_EVENT, { detail }));
+}
+
 // Subscribe before loading the initial snapshot. Deliver buffered changes once the views are ready.
 export async function listenForDataChanges(store) {
   const events = window.__TAURI__?.event;
@@ -11,8 +19,12 @@ export async function listenForDataChanges(store) {
   let retryTimer;
   let retryDelay = 1000;
 
+  function canFlush() {
+    return ready && !document.hidden && !busy && !retryTimer && pending.size > 0;
+  }
+
   function schedule() {
-    if (ready && !document.hidden && !busy && !retryTimer && pending.size) queueMicrotask(flush);
+    if (canFlush()) queueMicrotask(flush);
   }
 
   function holdOutlookStatus(value) {
@@ -32,7 +44,7 @@ export async function listenForDataChanges(store) {
   }
 
   async function flush() {
-    if (!ready || busy || !pending.size || document.hidden || retryTimer) return;
+    if (!canFlush()) return;
     busy = true;
     const batch = pending;
     pending = new Set();
@@ -79,7 +91,7 @@ export async function listenForDataChanges(store) {
   }
   return () => {
     ready = true;
-    document.addEventListener('tcplus:reconcile-data', event => receive(event.detail));
+    document.addEventListener(RECONCILE_EVENT, event => receive(event.detail));
     function resume() {
       if (document.hidden) return;
       if (!events) pending.add('tasks');

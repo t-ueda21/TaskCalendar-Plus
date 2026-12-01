@@ -1,5 +1,6 @@
 import { refreshTaskEditor } from './task-editor-presentation.js';
 import { t as translate } from './i18n.js';
+import { LOCAL_UPDATE_HEADERS } from './native-changes.js';
 
 const ACTIVE_INTERVAL = 4_000;
 const MAX_ERROR_INTERVAL = 60_000;
@@ -163,7 +164,7 @@ export function wireOutlookLinks(Store) {
     let failure;
     try {
       const response = await fetch(`/api/outlook/jobs/${encodeURIComponent(taskId)}/retry`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TCPlus-Local-Update': '1' },
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...LOCAL_UPDATE_HEADERS },
         body: '{}', signal: AbortSignal.timeout(REQUEST_TIMEOUT),
       });
       if (!response.ok) throw new Error(translate('outlook.failed'));
