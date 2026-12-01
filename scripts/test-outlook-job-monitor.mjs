@@ -8,19 +8,25 @@ try {
   await page.addInitScript(() => {
     const originalFetch = window.fetch.bind(window);
     const fixture = window.jobFixture = {
-      reads: 0, writes: 0, retries: [],
+      reads: 0, decodedRead: 0, writes: 0, retries: [],
       data: { jobs: [], counts: { pending: 0, working: 0, failed: 0, paused: 0, done: 0 } },
     };
     window.fetch = async (input, options) => {
       const url = new URL(input.url ?? input, location.href);
       const path = url.pathname;
       if (path === '/api/outlook/jobs') {
-        fixture.reads++;
+        const read = ++fixture.reads;
         fixture.view = url.searchParams.get('view');
         fixture.lastReadSignal = options.signal;
         const { data, nextError, holdNextRead } = fixture;
         fixture.nextError = fixture.holdNextRead = false;
         const response = Response.json(data, { status: nextError ? 503 : 200 });
+        const decode = response.json.bind(response);
+        response.json = async () => {
+          const body = await decode();
+          fixture.decodedRead = read;
+          return body;
+        };
         if (holdNextRead) await new Promise(resolve => { fixture.releaseRead = resolve; });
         return response;
       }
@@ -122,7 +128,16 @@ try {
   await retry.evaluate(node => { window.focusedRetry = node; });
   const activeBefore = await counts();
   await page.evaluate(() => { jobFixture.data.counts.done++; });
-  await page.clock.runFor(13_000);
+  // The next timer starts after the real response body has been decoded.
+  // Let each read finish before advancing the simulated clock another four seconds.
+  const waitForDecodedRead = read => page.waitForFunction(
+    read => jobFixture.decodedRead === read, read, { timeout: 3000 },
+  );
+  await waitForDecodedRead(activeBefore[0]);
+  for (let tick = 1; tick <= 3; tick++) {
+    await page.clock.runFor(4000);
+    await waitForDecodedRead(activeBefore[0] + tick);
+  }
   const activeAfter = await counts();
   assert.equal(activeAfter[0] - activeBefore[0], 3, 'active aggregate is polled even outside the returned page of jobs');
   assert.equal(activeAfter[1], activeBefore[1], 'identical active status produces no mutations');
@@ -130,6 +145,7 @@ try {
 
   await snapshot([failed], { pending: 1, working: 0, failed: 1, paused: 0 });
   await page.clock.runFor(4000);
+  await waitForDecodedRead(activeAfter[0] + 1);
   assert.match(await summary.textContent(), /反映待ち1件/);
   assert.equal(await page.evaluate(() => document.activeElement === focusedRetry), true, 'count changes retain the focused retry');
   await snapshot([{ ...failed, error: 'Localized failure' }], { pending: 0, working: 0, failed: 1, paused: 2 });
