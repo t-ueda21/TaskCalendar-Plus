@@ -1184,7 +1184,7 @@ async function deleteTag(id) {
     await _api.del(`/tags/${id}`);
     _tags = _tags.filter((t) => t.id !== id);
     publish("tags", _tags);
-    // The database reassigns affected tasks and removes the old tag from settings in the same transaction.
+    // The database reassigns affected tasks and removes the deleted tag from settings.
     await Promise.all([refreshTasks({ afterChange: true }), refreshSettings()]);
   } catch (e) {
     requestDataRefresh({ tasks: true, settings: true });

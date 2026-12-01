@@ -2,6 +2,10 @@ import { t } from './i18n.js';
 import { chooseAppItems } from './app-dialogs.js';
 import { calendarSelectionLabel } from './outlook-calendar-picker.js';
 
+function reconcileConfirmation() {
+  document.dispatchEvent(new CustomEvent('tcplus:reconcile-data', { detail: { tasks: true, jobs: true } }));
+}
+
 export function wireLegacySourceReview(dialog, Store, status) {
   const button = document.createElement('button');
   button.type = 'button'; button.className = 'btn'; button.hidden = true;
@@ -20,16 +24,21 @@ export function wireLegacySourceReview(dialog, Store, status) {
         items: candidates.map(row => ({ id: row.id, label: row.title, description: row.date })),
         onConfirm: async ids => {
           const chosen = new Set(ids);
-          const response = await fetch('/api/outlook/legacy-source', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TCPlus-Local-Update': '1' },
-            body: JSON.stringify({ calendar, tasks: candidates.filter(row => chosen.has(row.id)).map(({id, updatedAt}) => ({id, updatedAt})) }) });
-          const result = await response.json();
-          if (!response.ok) throw Error(result.error || t('outlook.failed'));
+          try {
+            const response = await fetch('/api/outlook/legacy-source', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TCPlus-Local-Update': '1' },
+              body: JSON.stringify({ calendar, tasks: candidates.filter(row => chosen.has(row.id)).map(({id, updatedAt}) => ({id, updatedAt})) }) });
+            const result = await response.json();
+            if (!response.ok) throw Error(result.error || t('outlook.failed'));
+          } catch (error) {
+            reconcileConfirmation();
+            throw error;
+          }
         },
       });
       if (!selected) return;
       try { await Store.refreshTasks({ afterChange: true }); }
       catch (error) {
-        document.dispatchEvent(new CustomEvent('tcplus:reconcile-data', { detail: {tasks:true, jobs:true} }));
+        reconcileConfirmation();
         throw error;
       }
       if (!dialog.open) return;
