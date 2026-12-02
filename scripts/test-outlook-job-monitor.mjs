@@ -19,9 +19,10 @@ try {
         fixture.view = url.searchParams.get('view');
         const { data, nextError, holdNextRead } = fixture;
         fixture.nextError = fixture.holdNextRead = false;
-        const response = Response.json(data, { status: nextError ? 503 : 200 });
+        // Capture the payload now so reading the mock body follows the virtual clock.
+        const snapshot = structuredClone(data);
         if (holdNextRead) await new Promise(resolve => { fixture.releaseRead = resolve; });
-        return response;
+        return { ok: !nextError, json: async () => snapshot };
       }
       if (path.startsWith('/api/outlook/jobs/') && path.endsWith('/retry')) {
         fixture.retries.push({ path, method: options.method });
@@ -99,7 +100,10 @@ try {
   await retry.evaluate(node => { window.focusedRetry = node; });
   const activeBefore = await counts();
   await page.evaluate(() => { jobFixture.data.counts.done++; });
-  await page.clock.runFor(13_000);
+  for (let poll = 1; poll <= 3; poll++) {
+    await page.clock.runFor(4000);
+    await page.waitForFunction(expected => jobFixture.reads >= expected, activeBefore[0] + poll, { timeout: 2500 });
+  }
   const activeAfter = await counts();
   assert.equal(activeAfter[0] - activeBefore[0], 3, 'active aggregate is polled even outside the returned page of jobs');
   assert.equal(activeAfter[1], activeBefore[1], 'identical active status produces no mutations');
