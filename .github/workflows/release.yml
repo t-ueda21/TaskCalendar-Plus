@@ -53,6 +53,19 @@ jobs:
           workspaces: src-tauri
       - name: Validate version
         run: node scripts/release-manifest.mjs --check
+      - name: Load verified test-only fixture for the fixed v4.0.7 source
+        shell: pwsh
+        run: |
+          $source = 'eb426e5bb49a2f6f54469afc65f178f77f6907cd'
+          $testCommit = '75d8d965a2b38433f855b5a6c551e03c8c3b4f6c'
+          $testPath = 'scripts/test-outlook-job-monitor.mjs'
+          if ($env:RELEASE_TAG -ne 'v4.0.7' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or $env:GITHUB_REF_NAME -ne 'codex/build-v4.0.7-tag' -or (git rev-parse HEAD) -ne $source) { throw 'Expected explicit v4.0.7 tag checkout' }
+          git fetch --no-tags --depth=1 origin $testCommit
+          if ($LASTEXITCODE -ne 0) { throw 'Test fixture commit missing' }
+          $changed = @(git diff --name-only $source $testCommit)
+          if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or $changed[0] -ne $testPath) { throw 'Test-only change required' }
+          git restore --source=$testCommit --worktree -- $testPath
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture checkout failed' }
       - name: Test
         shell: pwsh
         run: |
@@ -64,6 +77,14 @@ jobs:
             node $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "Test failed: $($_.Name)" }
           }
+      - name: Confirm the exact v4.0.7 source tree for packaging
+        shell: pwsh
+        run: |
+          git restore --source=HEAD --worktree -- scripts/test-outlook-job-monitor.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Could not restore tagged test driver' }
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne 'eb426e5bb49a2f6f54469afc65f178f77f6907cd') { throw 'Source differs from the published v4.0.7 tag' }
+          Write-Output "Packaging exact tagged checkout: $(git rev-parse HEAD)"
       - name: Build signed updater installer
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
