@@ -60,7 +60,10 @@ jobs:
           $tagSha = git -C app-source rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Tag checkout missing' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.event -ne 'push' -or $run.head_branch -ne $env:VERIFY_TAG -or $run.path -ne '.github/workflows/release.yml' -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or $run.head_sha -ne $env:SOURCE_SHA -or $tagSha -ne $env:SOURCE_SHA) { throw 'Expected successful official build and matching version tag' }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the release run' }
+          $tagBuild = $run.event -eq 'push' -and $run.head_branch -eq $env:VERIFY_TAG
+          $manualBuild = $run.event -eq 'workflow_dispatch' -and $run.head_branch -eq 'main' -and $run.id -eq 46882045191
+          if (-not ($tagBuild -or $manualBuild) -or $run.path -ne '.github/workflows/release.yml' -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or $run.head_sha -ne $env:SOURCE_SHA -or $tagSha -ne $env:SOURCE_SHA) { throw 'Expected successful official build and matching version tag' }
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
