@@ -88,6 +88,7 @@ async fn live_bidirectional_matrix_in_temporary_calendar() {
     crate::db::migrate(&c, "2026-10").unwrap();
     crate::repositories::settings_set(&c, &json!({"outlookWriteCalendarName":calendar,"outlookWriteEnabled":true,"outlookWriteDefault":true})).unwrap();
     let state = crate::api::AppState {
+        notify: Default::default(),
         os_locale: "ja-JP".into(),
         conn: Arc::new(Mutex::new(c)),
         static_root: Default::default(),
@@ -607,6 +608,7 @@ async fn live_reconcile_named_profile_database() {
         OutlookSyncRange::new(chrono::Local::now().naive_local(), days),
         tracked,
         legacy,
+        None,
     )
     .await
     .unwrap();
@@ -639,7 +641,7 @@ async fn live_complete_event_fields_and_gate(){
     let calendar=calendars::identify(&folder).unwrap();let items=automation::object_get(&folder,"Items").unwrap();
     let c=rusqlite::Connection::open_in_memory().unwrap();crate::db::migrate(&c,"2026-10").unwrap();
     crate::repositories::settings_set(&c,&json!({"outlookWriteCalendarName":calendar,"outlookWriteEnabled":false})).unwrap();
-    let state=crate::api::AppState{os_locale:"ja-JP".into(),conn:Arc::new(Mutex::new(c)),static_root:Default::default(),proposals:Default::default(),claude_command:None,codex_command:None,api_token:"isolated".into()};
+    let state=crate::api::AppState{notify:Default::default(),os_locale:"ja-JP".into(),conn:Arc::new(Mutex::new(c)),static_root:Default::default(),proposals:Default::default(),claude_command:None,codex_command:None,api_token:"isolated".into()};
     let day=chrono::Local::now().date_naive().succ_opt().unwrap();let date=date_key(day);let last=date_key(day+chrono::Duration::days(2));
     let range=OutlookSyncRange::dates(&date,&last).unwrap();
     {
@@ -688,7 +690,7 @@ async fn live_native_group_outbox_creates_one_master(){
         let input=json!({"id":id,"title":"Native template","date":scheduled,"endDate":scheduled,"startTime":"09:00","endTime":"10:00","memo":"Body","outlookEnabled":enabled,"recurrence":{"type":"native","native":rule,"groupId":"test-group","occurrenceDate":scheduled,"template":template}});
         crate::repositories::tasks_insert(&c,serde_json::from_value(input).unwrap()).unwrap();
     }
-    let state=crate::api::AppState{os_locale:"ja-JP".into(),conn:Arc::new(Mutex::new(c)),static_root:Default::default(),proposals:Default::default(),claude_command:None,codex_command:None,api_token:"isolated".into()};
+    let state=crate::api::AppState{notify:Default::default(),os_locale:"ja-JP".into(),conn:Arc::new(Mutex::new(c)),static_root:Default::default(),proposals:Default::default(),claude_command:None,codex_command:None,api_token:"isolated".into()};
     flush(&state).await;assert_eq!(automation::integer(&items,"Count").unwrap(),1);
     let result=synchronize(&state,&calendar,OutlookSyncRange::dates(&date,&end).unwrap()).await;assert_eq!(result["added"],1,"only third untracked occurrence imports: {result}");
     {let c=state.conn.lock().unwrap();let all=crate::repositories::tasks_list(&c).unwrap();assert_eq!(all.len(),3);assert!(all.iter().any(|t|t.id=="native-b"&&!t.outlook_enabled));crate::outlook_jobs::enable(&c,"native-b").unwrap();}

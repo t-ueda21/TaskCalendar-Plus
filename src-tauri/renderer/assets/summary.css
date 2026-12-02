@@ -13,7 +13,8 @@
 .summarySegment .btn:last-child { border-left: 1px solid var(--border-strong); border-radius: 0 calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px) 0; }
 .summarySegment .btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-strong); }
 .summarySegment .btn:focus-visible { outline-offset: -3px; }
-.summaryPeriodNav { display: flex; align-items: center; gap: 6px; flex-shrink: 0; padding-right: 12px; border-right: 1px solid var(--border-strong); }
+.summaryPeriodNav { display: flex; align-items: center; gap: 6px; padding-right: 12px; border-right: 1px solid var(--border-strong); }
+.summaryToolbarControls > :is(.summaryPeriodNav, .uiToggle) { flex-shrink: 1; white-space: normal; }
 .summaryToolbarControls > .uiToggle { margin-left: 6px; }
 .summaryPeriodDisplay { display: flex; align-items: center; justify-content: flex-start; min-width: 120px; padding: 0 8px 0 0; text-align: left; white-space: nowrap; }
 .summaryPeriodDisplay > strong { font-size: 18px; line-height: 24px; color: var(--accent-strong); }

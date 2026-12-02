@@ -9,8 +9,9 @@ import { startHeaderClock, timeToMinutes } from "./ui-utils.js";
 import { applyUiColor } from "./ui-color-picker.js";
 import { initAppUpdater } from "./app-updater.js";
 import { mountViewTemplates } from "./view-shell.js";
-import { resolveLocale, setLocale, applyTranslations, t as translate, th as translateHtml } from './i18n.js';
+import { getLocale, resolveLocale, setLocale, applyTranslations, t as translate, th as translateHtml } from './i18n.js';
 import { wireOutlookLinks } from "./outlook-link.js";
+import { listenForDataChanges } from "./native-changes.js";
 
 // SPAシェル(app.html)で切替可能なビュー一覧。
 const VIEW_MODULE_LOADERS = {
@@ -103,7 +104,7 @@ async function switchView(name) {
 
 function _wireShellNav() {
   document.querySelectorAll('[data-outlook-open]').forEach(button => button.addEventListener('click', () => {
-    // 現在のタブの日付・保存後処理を引き継いで取得設定を開く。
+    // 現在のタブで選んだ日付を引き継いで取得設定を開く。
     button.closest('.view')?.querySelector('[data-settings-btn]')?.click();
     document.querySelector('[data-settings-tab="outlook"]')?.click();
   }));
@@ -148,9 +149,11 @@ async function bootstrap() {
   try {
     mountViewTemplates();
     await window.tcplusUiPreferences?.ready;
+    const deliverDataChanges = await listenForDataChanges(Store);
     await Store.init();
     const { osLocale } = Store.getRuntimeInfo();
     let appliedLocale;
+    let applyingSettings = false;
     const syncLanguage = ({ uiLanguage }) => {
       const locale = resolveLocale(uiLanguage, osLocale);
       if (locale === appliedLocale) return;
@@ -162,10 +165,25 @@ async function bootstrap() {
         console.warn('[native language]', error);
       });
     };
-    syncLanguage(Store.getSettings());
+    const initialSettings = Store.getSettings();
+    syncLanguage(initialSettings);
+    _startAutoOpenTimer(initialSettings);
     wireOutlookLinks(Store);
-    Store.subscribe("settings", syncLanguage);
-    document.addEventListener('tcplus:language', () => { for (const view of _mountedViews.values()) view.activate?.(); });
+    deliverDataChanges();
+    Store.subscribe("settings", settings => {
+      const previousLocale = getLocale();
+      applyingSettings = true;
+      try {
+        syncLanguage(settings);
+      } finally {
+        applyingSettings = false;
+      }
+      const languageChanged = previousLocale !== getLocale();
+      for (const view of _mountedViews.values()) view.applySettings(settings, languageChanged);
+    });
+    document.addEventListener('tcplus:language', () => {
+      if (!applyingSettings) _mountedViews.get(_currentView)?.activate?.();
+    });
     let translating = false;
     new MutationObserver(records => {
       if (translating) return;
@@ -203,51 +221,41 @@ if (document.readyState === "loading") {
 
 // ── 自動Webオープンタイマー ──────────────────────────
 // 設定された時刻に、設定されたURLを自動で開く
-(function _startAutoOpenTimer() {
-  const _firedToday = new Set();
+function _startAutoOpenTimer(initialSettings) {
+  const firedMinutes = new Set();
+  let firedDate, timer, url, minutes;
 
-  function _autoOpenUrl(value) {
-    const raw = String(value ?? "").trim();
-    return /^https?:\/\/\S+$/i.test(raw) ? raw : "";
-  }
-
-  function _checkAutoOpen() {
-    // Store.getSettings() は正規化済み(有効/無効は真偽値、時刻は HH:MM の配列)。
-    const settings = Store.getSettings();
-    if (settings.urlAutoOpenEnabled !== true) return;
-    const url = _autoOpenUrl(settings.urlAutoOpenUrl);
-    if (!url) return;
-
-    const openAtMins = new Set(settings.urlAutoOpenTimes.map(timeToMinutes));
-
-    const now = new Date();
-    const key = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
-    const mins = now.getHours() * 60 + now.getMinutes();
-    const fireKey = `${key}:${mins}`;
-    if (openAtMins.has(mins) && !_firedToday.has(fireKey)) {
-      _firedToday.add(fireKey);
+  function checkMinute(now) {
+    const date = now.toDateString();
+    if (date !== firedDate) {
+      firedDate = date;
+      firedMinutes.clear();
+    }
+    const minute = now.getHours() * 60 + now.getMinutes();
+    if (minutes.has(minute) && !firedMinutes.has(minute)) {
+      firedMinutes.add(minute);
       window.open(url, "_blank");
     }
-    // 日付変わったら古い記録を掃除
-    if (_firedToday.size > 10) {
-      for (const k of _firedToday) {
-        if (!k.startsWith(key)) _firedToday.delete(k);
-      }
-    }
   }
 
-  // 毎分0秒直後にチェックするため、次の分頭までの遅延を計算して起動
-  function _scheduleNextMinute() {
+  function tick() {
     const now = new Date();
-    const msToNextMinute = (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 100;
-    setTimeout(() => {
-      _checkAutoOpen();
-      setInterval(_checkAutoOpen, 60_000);
-      // _scheduleNextMinute は最初の1回だけ呼ぶ（以降はsetIntervalで担う）
-    }, msToNextMinute);
+    timer = setTimeout(tick, (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 100);
+    checkMinute(now);
   }
 
-  // 起動直後にも1回チェック（アプリが該当時刻内に起動された場合のため）
-  _checkAutoOpen();
-  _scheduleNextMinute();
-})();
+  function configure({ urlAutoOpenEnabled, urlAutoOpenUrl, urlAutoOpenTimes }) {
+    if (!urlAutoOpenEnabled || !/^https?:\/\/\S+$/i.test(urlAutoOpenUrl) || !urlAutoOpenTimes.length) {
+      clearTimeout(timer);
+      timer = undefined;
+      return;
+    }
+    url = urlAutoOpenUrl;
+    minutes = new Set(urlAutoOpenTimes.map(timeToMinutes));
+    if (timer === undefined) tick();
+    else checkMinute(new Date());
+  }
+
+  configure(initialSettings);
+  Store.subscribe("settings", configure);
+}

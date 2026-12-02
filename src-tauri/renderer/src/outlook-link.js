@@ -1,9 +1,8 @@
 import { refreshTaskEditor } from './task-editor-presentation.js';
 import { t as translate } from './i18n.js';
+import { LOCAL_UPDATE_HEADERS } from './native-changes.js';
 
 const ACTIVE_INTERVAL = 4_000;
-// A worker or an inbound sync can change jobs without changing any local task.
-const IDLE_INTERVAL = 5 * 60_000;
 const MAX_ERROR_INTERVAL = 60_000;
 const REQUEST_TIMEOUT = 15_000;
 
@@ -64,44 +63,58 @@ function statusFromResponse(data, writeEnabled) {
   };
 }
 
-function createStatusMonitor(updateStatus) {
+function createStatusMonitor(isEnabled, updateStatus) {
   let timer;
-  let inFlight;
+  let active;
   let requested = false;
   let errorDelay = ACTIVE_INTERVAL;
 
   function refresh() {
     clearTimeout(timer);
-    if (document.hidden) return;
+    if (!isEnabled() || document.hidden) {
+      active?.controller.abort();
+      active = null;
+      requested = false;
+      errorDelay = ACTIVE_INTERVAL;
+      return;
+    }
     requested = true;
-    inFlight ??= Promise.resolve().then(readJobs);
-    return inFlight;
+    if (!active) {
+      const controller = new AbortController();
+      active = { controller, promise: Promise.resolve().then(() => readJobs(controller.signal)) };
+    }
+    return active.promise;
   }
 
-  async function readJobs() {
-    let delay = IDLE_INTERVAL;
-    while (requested && !document.hidden) {
+  async function readJobs(signal) {
+    let delay = 0;
+    while (requested && !signal.aborted && !document.hidden) {
       requested = false;
       try {
-        const response = await fetch('/api/outlook/jobs?view=status', { cache: 'no-store', signal: AbortSignal.timeout(REQUEST_TIMEOUT) });
+        const response = await fetch('/api/outlook/jobs?view=status', {
+          cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT)]),
+        });
         if (!response.ok) throw new Error(translate('outlook.statusFailed'));
         const data = await response.json();
         // A save, retry or resume during the read invalidates its snapshot.
-        if (requested || document.hidden) continue;
-        delay = updateStatus(data) > 0 ? ACTIVE_INTERVAL : IDLE_INTERVAL;
+        if (signal.aborted || requested || document.hidden) continue;
+        delay = updateStatus(data) > 0 ? ACTIVE_INTERVAL : 0;
         errorDelay = ACTIVE_INTERVAL;
       } catch (error) {
+        if (signal.aborted) return;
         console.warn('[Outlook status]', error);
         delay = errorDelay;
         errorDelay = Math.min(errorDelay * 2, MAX_ERROR_INTERVAL);
       }
     }
-    inFlight = null;
-    if (!document.hidden) timer = setTimeout(refresh, delay);
+    if (signal.aborted) return;
+    active = null;
+    if (delay && !document.hidden) timer = setTimeout(refresh, delay);
   }
 
-  document.addEventListener('visibilitychange', refresh);
-  window.addEventListener('focus', refresh);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) refresh();
+  });
   return refresh;
 }
 
@@ -113,8 +126,10 @@ export function wireOutlookLinks(Store) {
   let renderedStatus;
   let writeEnabled;
   let writeDefault;
+  let savedLanguage;
+  let settingsPending = false;
 
-  const refresh = createStatusMonitor(data => {
+  const refresh = createStatusMonitor(() => writeEnabled && !settingsPending, data => {
     latest = statusFromResponse(data, writeEnabled);
     const signature = JSON.stringify(latest);
     if (signature !== renderedStatus) {
@@ -125,10 +140,11 @@ export function wireOutlookLinks(Store) {
   });
 
   function render() {
-    if (!latest) return;
-    const { failed, enabled } = latest;
-    const summary = translate('outlook.jobCounts', latest) + (enabled ? '' : ' ' + translate('outlook.writePaused'));
-    const failures = new Map(latest.failures);
+    const { failed = 0, enabled = false } = latest ?? {};
+    const summary = latest
+      ? translate('outlook.jobCounts', latest) + (enabled ? '' : ' ' + translate('outlook.writePaused'))
+      : translate(writeEnabled ? 'outlook.loading' : 'outlook.writePaused');
+    const failures = new Map(latest?.failures);
     for (const panel of panels) panel(summary, failures, enabled, retrying);
     if (!banner) {
       banner = document.createElement('div');
@@ -148,7 +164,8 @@ export function wireOutlookLinks(Store) {
     let failure;
     try {
       const response = await fetch(`/api/outlook/jobs/${encodeURIComponent(taskId)}/retry`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...LOCAL_UPDATE_HEADERS },
+        body: '{}', signal: AbortSignal.timeout(REQUEST_TIMEOUT),
       });
       if (!response.ok) throw new Error(translate('outlook.failed'));
     } catch (error) {
@@ -172,19 +189,31 @@ export function wireOutlookLinks(Store) {
     }
   }
 
-  function settingsChanged(settings) {
+  function settingsChanged(settings, change) {
     const enabled = settings.outlookWriteEnabled === true;
     const byDefault = settings.outlookWriteDefault === true;
-    if (enabled === writeEnabled && byDefault === writeDefault) return;
     const gateChanged = enabled !== writeEnabled;
-    writeEnabled = enabled;
-    writeDefault = byDefault;
-    updateEditors();
-    if (gateChanged) void refresh();
+    const initial = writeEnabled === undefined;
+    const languageChanged = settings.uiLanguage !== savedLanguage;
+    savedLanguage = settings.uiLanguage;
+    if (gateChanged || byDefault !== writeDefault) {
+      writeEnabled = enabled;
+      writeDefault = byDefault;
+      updateEditors();
+    }
+    if (gateChanged) {
+      latest = undefined;
+      renderedStatus = undefined;
+      render();
+    }
+    // Startup and native changes deliver one status event after any settings and task snapshots.
+    if (initial || (enabled && change?.nativeChange)) return;
+    if (gateChanged || (enabled && languageChanged)) void refresh();
   }
 
   settingsChanged(Store.getSettings());
   Store.subscribe('tasks', (_, changed) => {
+    if (!writeEnabled) return;
     const affectsOutlook = task => task.outlookEnabled || task.outlookOccurrenceKey || task.outlookSeriesId || task.recurrence?.native;
     if (!changed || changed.some(affectsOutlook)) void refresh();
   });
@@ -192,7 +221,11 @@ export function wireOutlookLinks(Store) {
   document.addEventListener('tcplus:language', () => {
     updateEditors();
     render();
-    void refresh(); // Job errors are translated by the server.
   });
+  document.addEventListener('tcplus:outlook-settings-pending', ({ detail }) => {
+    settingsPending = detail === true;
+    if (settingsPending) void refresh();
+  });
+  document.addEventListener('tcplus:outlook-status-changed', refresh);
   document.addEventListener('tcplus:refresh-outlook-jobs', refresh);
 }

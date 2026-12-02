@@ -380,9 +380,6 @@ export function init(rootEl) {
     _renderDayTasks();
     _renderWeekTasks();
   });
-  Store.subscribe("settings", () => {
-    _applySettingsSnapshot(Store.getSettings());
-  });
 
   _wireDragDropTargets();
   _batchControl = wireTaskBatch(_root, Store, {
@@ -430,8 +427,8 @@ function _cacheDOM() {
   $calendarDayWeather = _root.querySelector("[data-calendar-day-weather]");
 }
 
-function _applySettingsSnapshot(nextSettings) {
-  _settings = { ...nextSettings };
+export function applySettings(nextSettings, languageChanged) {
+  _settings = nextSettings;
   _granularity = _settings.granularity;
   _businessOnly = _settings.showBusinessDaysOnly;
   if (_root.hidden) return;
@@ -439,6 +436,11 @@ function _applySettingsSnapshot(nextSettings) {
   if ($granularitySelect) $granularitySelect.value = String(_granularity);
   if ($businessOnlyChk) $businessOnlyChk.checked = _businessOnly;
 
+  if (languageChanged) {
+    _updateShiftLabels();
+    _updateDateLabel();
+    _miniCalInst?.refresh();
+  }
   _renderTimeGrids();
   _renderWeekColumns();
   _renderDayTasks();
@@ -455,7 +457,6 @@ function _wireSettingsButton() {
   if (!settingsDialog) return;
   _settingsDialogControl = wireSettingsDialog(settingsDialog, Store, {
     getTagMgrSeedDate: () => _viewDate,
-    onAfterSave: (patch) => _applySettingsSnapshot({ ...Store.getSettings(), ...patch }),
     getWeatherLocationOptions,
     triggerRoot: _root,
   });
@@ -661,16 +662,17 @@ async function _renderCalendarWeather() {
   const rangeEnd = formatDateKey(addDays(mon, 5));
 
   try {
-    const [selectedWeather, weeklyRows] = await Promise.all([
-      getWeatherByDate(selectedDateKey),
+    const outsideWeek = selectedDateKey < rangeStart || selectedDateKey > rangeEnd;
+    const [weeklyRows, outsideWeather] = await Promise.all([
       getWeatherRange(rangeStart, rangeEnd),
+      outsideWeek ? getWeatherByDate(selectedDateKey) : null,
     ]);
 
     if (token !== _weatherRenderToken || _root.hidden) return;
 
     if ($calendarDayWeather) {
       $calendarDayWeather.classList.remove("loading");
-      renderWeatherInto($calendarDayWeather, selectedWeather);
+      renderWeatherInto($calendarDayWeather, weeklyRows[selectedDateKey] ?? outsideWeather);
     }
 
     DAY_META.forEach(({ key, offset }) => {

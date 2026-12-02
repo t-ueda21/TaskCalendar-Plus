@@ -141,7 +141,13 @@ impl OutlookSyncRange {
     }
 }
 
+pub struct AutomaticImport {
+    pub conn: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    pub generation: i64,
+}
+
 struct OutlookRequest {
+    automatic: Option<AutomaticImport>,
     tracked: Vec<reconcile::Tracked>,
     legacy:Vec<reconcile::legacy::Target>,
     calendar_name: String,
@@ -216,7 +222,22 @@ fn outlook_worker_loop(rx: std_mpsc::Receiver<WorkerRequest>) {
                 recurrence::execute(&ns,&request)
             })();let _=reply.send(result);},
             WorkerRequest::Calendars(reply) => {let _=reply.send(calendars::discover());},
-            WorkerRequest::Fetch(req) => { let result = get_outlook_events(&req.calendar_name, req.range).map(|mut snapshot| { reconcile::adopt_legacy(&mut snapshot,&req.calendar_name,req.legacy); snapshot.observations=reconcile::observe(req.tracked,&snapshot.events,&snapshot.cancelled);snapshot }); let _ = req.reply.send(result); },
+            WorkerRequest::Fetch(req) => {
+                let result = (|| {
+                    // An import may be queued behind a write on this STA thread.
+                    if let Some(check) = req.automatic {
+                        let db = check.conn.lock().map_err(|_| "Database lock failed")?;
+                        if crate::data_changes::import_generation(&db).map_err(|e| e.to_string())? != check.generation {
+                            return Err("Outlook自動同期の設定が変更されました".into());
+                        }
+                    }
+                    let mut snapshot = get_outlook_events(&req.calendar_name, req.range)?;
+                    reconcile::adopt_legacy(&mut snapshot, &req.calendar_name, req.legacy);
+                    snapshot.observations = reconcile::observe(req.tracked, &snapshot.events, &snapshot.cancelled);
+                    Ok(snapshot)
+                })();
+                let _ = req.reply.send(result);
+            }
             WorkerRequest::Write(request, reply) => { let _ = reply.send(write_outlook_event(&request)); },
         }
     }
@@ -240,13 +261,16 @@ pub async fn fetch_events_in_range(calendar_name: String, range: OutlookSyncRang
 }
 #[cfg(test)]
 pub async fn fetch_for_sync(calendar_name: String, range: OutlookSyncRange, tracked: Vec<reconcile::Tracked>) -> Result<OutlookSnapshot, String> {
-    fetch_reconcile(calendar_name,range,tracked,Vec::new()).await
+    fetch_reconcile(calendar_name,range,tracked,Vec::new(),None).await
 }
-pub async fn fetch_reconcile(calendar_name:String,range:OutlookSyncRange,tracked:Vec<reconcile::Tracked>,legacy:Vec<reconcile::legacy::Target>)->Result<OutlookSnapshot,String>{
+pub async fn fetch_reconcile(
+    calendar_name: String, range: OutlookSyncRange, tracked: Vec<reconcile::Tracked>,
+    legacy: Vec<reconcile::legacy::Target>, automatic: Option<AutomaticImport>,
+) -> Result<OutlookSnapshot, String> {
     let tx = worker_sender();
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(WorkerRequest::Fetch(OutlookRequest {
-        tracked,legacy,
+        tracked,legacy,automatic,
         calendar_name,
         range,
         reply: reply_tx,
