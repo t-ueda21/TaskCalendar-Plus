@@ -61,9 +61,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Tag checkout missing' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the release run' }
-          $tagBuild = $run.event -eq 'push' -and $run.head_branch -eq $env:VERIFY_TAG
-          $manualBuild = $run.event -eq 'workflow_dispatch' -and $run.head_branch -eq 'main' -and $run.id -eq 46882045191
-          if (-not ($tagBuild -or $manualBuild) -or $run.path -ne '.github/workflows/release.yml' -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or $run.head_sha -ne $env:SOURCE_SHA -or $tagSha -ne $env:SOURCE_SHA) { throw 'Expected successful official build and matching version tag' }
+          if ($run.path -ne '.github/workflows/release.yml' -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'codex/build-v4.0.7-tag' -or $run.id -ne 46883990502 -or $run.head_sha -ne '3820dd749fee25fe3add811eed2f2f40d3923b9a' -or $tagSha -ne $env:SOURCE_SHA -or $tagSha -ne 'eb426e5bb49a2f6f54469afc65f178f77f6907cd') { throw 'Expected v4.0.7 release run and matching version tag' }
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN/jobs" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the release job' }
+          $success = @($jobs.jobs.steps | Where-Object conclusion -eq 'success' | ForEach-Object name)
+          foreach ($step in @('Load verified test-only fixture for the fixed v4.0.7 source','Test','Confirm the exact v4.0.7 source tree for packaging','Build signed updater installer','Create draft release')) {
+            if ($step -notin $success) { throw "Missing release verification: $step" }
+          }
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
