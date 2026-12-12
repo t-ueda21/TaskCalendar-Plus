@@ -1,16 +1,47 @@
 # TaskCalendar+
 
-> **v4.0.8**では、Outlookの予定を取得すると起動中のカレンダーに反映されます。登録設定は必要なときだけ開けます。[更新内容](docs/releases/v4.0.8.md)
+TaskCalendar+ は、予定と作業記録を管理する Windows アプリです。案件別の工数集計から日報作成まで、カレンダーの登録内容を活用できます。
 
-[v3.0.4の更新画面とリファクタリングの前後比較](docs/reviews/v3.0.4.md)も掲載しています。
+**[Windows 版をダウンロード](https://github.com/t-ueda21/TaskCalendar-Plus/releases/latest)** ・ [アプリ紹介（約50秒）](#video-intro) ・ [機能と内部処理（6分25秒）](#video-guide)
 
-**予定を入れる。作業時間を見渡す。日報にまとめる。**
+> **[v4.0.9](docs/releases/v4.0.9.md)** で日本語ナレーション・字幕付きの動画を2本追加しました。v4.0.9 への更新時はアプリ内の「更新内容」からも再生できます。
 
-v4.0.8は[EXE](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.8/TaskCalendar%2B_4.0.8_x64-setup.exe)／[インストーラー入りZIP](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.8/TaskCalendar%2B_4.0.8_x64-setup.zip)から取得できます。ZIPは展開後にインストーラーを実行します。通常のアプリ内更新にも対応します。
+## インストール
 
-TaskCalendar+ は、予定と作業記録をカレンダーで管理する Windows アプリです。案件や作業の種類ごとにタグを付けると、一日・一か月の工数を集計できます。
+[EXE](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.9/TaskCalendar%2B_4.0.9_x64-setup.exe) または [インストーラー入り ZIP](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.9/TaskCalendar%2B_4.0.9_x64-setup.zip) を選択してください。ZIP は展開後に EXE を実行します。既存のアプリからも更新可能です。
 
-[Windows版をダウンロード](https://github.com/t-ueda21/TaskCalendar-Plus/releases/latest) ・ [変更履歴](CHANGELOG.md) ・ [サンプルデータ](docs/examples/sample-backup.json)
+[変更履歴](CHANGELOG.md) ・ [サンプルデータ](docs/examples/sample-backup.json) ・ [v3.0.4 の更新画面とリファクタリングの比較](docs/reviews/v3.0.4.md)
+
+## 解説動画
+
+音声はプレーヤーのミュート解除で有効になります。再生できない場合は各動画の MP4 をダウンロードしてください。
+
+<a name="video-intro"></a>
+
+### アプリ紹介
+
+**約50秒**　予定の登録、設計時間の集計、日報へのコピーを紹介します。 [MP4 をダウンロード](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.9/TaskCalendar-Plus_01_Intro.mp4)
+
+https://github.com/user-attachments/assets/3bed27c3-22e2-4942-be76-1ede0a690a01
+
+<a name="video-guide"></a>
+
+### 機能と内部処理
+
+**6分25秒・全8章**　画面操作と JavaScript、Rust、SQLite の処理を対応させて解説します。 [MP4 をダウンロード](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.9/TaskCalendar-Plus_02_Guide.mp4)
+
+https://github.com/user-attachments/assets/c88e3c2b-7088-4511-b144-12c722c9309b
+
+| 開始 | 内容 | 開始 | 内容 |
+| --- | --- | --- | --- |
+| 00:00 | 勤務時間とタグ | 03:31 | 月間・年間サマリー |
+| 00:36 | 予定登録と保存処理 | 04:09 | Outlook 連携と更新通知 |
+| 01:35 | 編集・一括変更と競合検知 | 05:01 | AI モードと提案の確定 |
+| 02:15 | 日報と工数計算 | 05:36 | 設定とデータ移行 |
+
+両動画は v4.0.8 の画面とサンプルデータを使用しています。Outlook・AI 連携は模擬応答です。音声提供　VOICEVOX:四国めたん
+
+## カレンダーの表示例
 
 <a href="docs/images/v4.0.2-readme/calendar-week.png"><img src="docs/images/v4.0.2-readme/calendar-week.png" alt="v4.0.2の週表示。月次の合計時間と残業時間、日次のタグ別集計、現在時刻の赤い線を表示" width="800"></a>
 

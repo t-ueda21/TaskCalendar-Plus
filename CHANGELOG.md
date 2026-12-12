@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [4.0.9] - 2026-12-12
+
+- README とリリースに [アプリ紹介（約50秒）](https://github.com/t-ueda21/TaskCalendar-Plus#video-intro) と [機能・内部処理解説（6分25秒）](https://github.com/t-ueda21/TaskCalendar-Plus#video-guide) を追加しました。アプリ内の更新内容にも再生リンクを掲載しました。
+
 ## [4.0.8] - 2026-12-12
 
 - Outlookの手動取得と自動同期が重なっても、取り込んだ予定を起動中の画面に反映します。取得中に設定画面を閉じても処理は続きます。
