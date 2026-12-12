@@ -30,7 +30,9 @@ https://github.com/user-attachments/assets/3bed27c3-22e2-4942-be76-1ede0a690a01
 
 **6分25秒・全8章**　画面操作と JavaScript、Rust、SQLite の処理を対応させて解説します。 [MP4 をダウンロード](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.9/TaskCalendar-Plus_02_Guide.mp4)
 
-https://github.com/user-attachments/assets/c88e3c2b-7088-4511-b144-12c722c9309b
+https://github.com/user-attachments/assets/71c265db-6997-4981-ab55-a8aed44f1db0
+
+**02:53 から勤務時間内の重複例**　設計が 9〜11 時、会議が 10〜12 時の場合、全体の工数は 3 時間、サイドバーのタグ別合計は 4 時間です。03:16 から、両者を一致させる登録方法を解説します。
 
 | 開始 | 内容 | 開始 | 内容 |
 | --- | --- | --- | --- |
