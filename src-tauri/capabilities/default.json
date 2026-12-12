@@ -11,6 +11,8 @@
     ]
   },
   "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-get-api-token",
     "allow-get-ui-preferences",
     "allow-set-ui-theme",

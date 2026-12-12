@@ -95,6 +95,7 @@ try {
   await page.locator('[data-view="calendar"] [data-settings-btn]').click();
   const outlookTab = page.locator('[data-settings-tab="outlook"]');
   await outlookTab.click();
+  await page.locator('.outlookWriteSettings summary').click();
   const retry = errors.getByRole('button', { name: '再試行' });
   await retry.focus();
   await retry.evaluate(node => { window.focusedRetry = node; });

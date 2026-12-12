@@ -640,6 +640,11 @@ async fn outlook_legacy_source(State(state):State<AppState>,body:Bytes)->Respons
 }
 
 async fn outlook_sync(state: AppState, request: Value) -> Response {
+    // Serialize the whole import, including revision capture and commit. The COM
+    // thread alone serializes only the read, so overlapping imports can otherwise
+    // invalidate each other's snapshot and defer newly discovered appointments.
+    static IMPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _import = IMPORT.lock().await;
     let settings = {
         let conn = lock_conn(&state);
         match repo::settings_get(&conn) {

@@ -28,7 +28,7 @@ export function wireLegacySourceReview(dialog, Store, status) {
       });
       if (!selected || !dialog.open) return;
       pending = null; button.hidden = true;
-      await Store.refreshTasks();
+      await Store.refreshTasks({ afterChange: true });
       status.textContent = t('outlook.legacyConfirmed'); status.className = 'settingsOutlookStatus success';
     } catch (error) { status.textContent = String(error.message ?? error); status.className = 'settingsOutlookStatus error'; }
     finally { running = false; button.disabled = false; }

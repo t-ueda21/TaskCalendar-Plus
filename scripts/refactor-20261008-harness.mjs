@@ -98,7 +98,12 @@ export async function openHarness({root=process.cwd(),output=null}={}) {
     const NativeDate=Date;const fixed=new NativeDate(fixedNow).valueOf();
     globalThis.Date=class extends NativeDate{constructor(...args){super(...(args.length?args:[fixed]));}static now(){return fixed;}};
     let prefs={theme:'light',zoom:1};
-    window.__TAURI__={core:{async invoke(command,args){
+    window.__TAURI__={event:{async listen(name,callback){
+      const type='harness-native:'+name;
+      const listener=e=>callback({event:name,payload:e.detail});
+      window.addEventListener(type,listener);
+      return ()=>window.removeEventListener(type,listener);
+    }},core:{async invoke(command,args){
       await window.__recordNative(command,args);
       if(command==='get_api_token')return 'synthetic-token';
       if(command==='get_ui_preferences')return {...prefs};
