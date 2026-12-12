@@ -148,13 +148,6 @@ export function init(rootEl) {
     _renderDaySummaryBubble(dateKey, Store.getTasksByDate(dateKey));
     _renderInsightMeta(dateKey);
   });
-  Store.subscribe("settings", () => {
-    _settings = Store.getSettings();
-    if (_root.hidden) return;
-    const dateKey = formatDateKey(_selectedDate);
-    void _renderTaskDayWeather(dateKey);
-    _render();
-  });
 
   _selectDate(_resolveInitialDate());
 
@@ -247,6 +240,17 @@ function _resolveInitialDate() {
 export function activate() {
   _settings = Store.getSettings();
   _selectDate(_resolveInitialDate());
+}
+
+export function applySettings(nextSettings, languageChanged) {
+  _settings = nextSettings;
+  if (_root.hidden) return;
+  if (languageChanged) {
+    _selectDate(_selectedDate);
+    return;
+  }
+  void _renderTaskDayWeather(formatDateKey(_selectedDate));
+  _render();
 }
 
 // ── DOM キャッシュ ─────────────────────────────────────
@@ -751,10 +755,6 @@ function _wireSettingsButton() {
   if (!settingsDialog) return;
   _settingsDialogControl = wireSettingsDialog(settingsDialog, Store, {
     getTagMgrSeedDate: () => _selectedDate,
-    onAfterSave: (patch) => {
-      _settings = { ...Store.getSettings(), ...patch };
-      _render();
-    },
     getWeatherLocationOptions,
     triggerRoot: _root,
   });

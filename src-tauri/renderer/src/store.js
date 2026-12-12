@@ -1,4 +1,5 @@
 import { DEFAULT_SETTINGS, _normalizeSettings, _normalizeMonthTagOrders, _cloneCompanyHolidayEntries } from './settings-model.js';
+import { LOCAL_UPDATE_HEADERS, requestDataRefresh } from './native-changes.js';
 export { AI_PROVIDER_LABELS } from './settings-model.js';
 import { expandNativeDates } from "./native-recurrence-dates.js";
 import { normalizeNativeRule } from "./native-recurrence.js";
@@ -174,14 +175,14 @@ function subscribe(channel, fn) {
   return () => _subscribers.get(channel)?.delete(fn); // unsubscribe
 }
 
-function publish(channel, payload, changedTasks) {
+function publish(channel, payload, detail) {
   if (channel === "tasks") {
     _taskEtag = null;
     _invalidateTaskIndex();
   }
   if (["tasks", "tags", "settings"].includes(channel)) _clearSummaryCache();
   _subscribers.get(channel)?.forEach((fn) => {
-    try { fn(payload, changedTasks); } catch (e) { console.error("[store] subscriber error:", e); }
+    try { fn(payload, detail); } catch (e) { console.error("[store] subscriber error:", e); }
   });
 }
 
@@ -305,9 +306,7 @@ async function _reloadFromSource(channel = "all") {
       publish("tags", _tags);
     }
     if (channel === "all" || channel === "settings") {
-      const settings = await _api.get("/settings");
-      _settings = _normalizeSettings(settings);
-      publish("settings", _settings);
+      await refreshSettings();
     }
   } catch (e) {
     console.warn("[store] sync reload failed:", e);
@@ -320,11 +319,20 @@ async function _reloadFromSource(channel = "all") {
 // ── API ヘルパー ──────────────────────────────────────
 const _api = {
   async _request(path, options = {}) {
-    const res = await fetch(`/api${path}`, options);
-    if (!res.ok) throw new Error(`${options.method || "GET"} /api${path} → ${res.status}`);
-    if (res.status === 204) return null;
-    const text = await res.text();
-    return text ? JSON.parse(text) : null;
+    const writing = options.method && options.method !== 'GET';
+    if (writing) {
+      options.headers = { ...options.headers, ...LOCAL_UPDATE_HEADERS };
+    }
+    try {
+      const res = await fetch(`/api${path}`, options);
+      if (!res.ok) throw new Error(`${options.method || "GET"} /api${path} → ${res.status}`);
+      if (res.status === 204) return null;
+      const text = await res.text();
+      return text ? JSON.parse(text) : null;
+    } catch (error) {
+      if (writing && (path.startsWith('/tasks') || path.startsWith('/outlook/series/'))) requestDataRefresh({ tasks: true });
+      throw error;
+    }
   },
   async get(path) {
     return this._request(path);
@@ -353,6 +361,7 @@ let _tasks = [];
 let _tasksGeneration = 0;
 let _taskEtag = null;
 let _taskRefreshPromise = null;
+let _taskReadInvalidated = false;
 let _tasksByDate = null;
 let _tasksByMonth = null;
 const _daySummaryCache = new Map();
@@ -397,24 +406,25 @@ async function _readTaskSnapshot(etag = null) {
   return { tasks, etag: res.headers?.get('ETag') ?? null, unchanged: false };
 }
 
-// A completed Outlook import makes any GET started before it stale, including a 304.
+// True when subscribers received a new snapshot. A committed change invalidates an older in-flight read.
 function refreshTasks({ afterChange = false } = {}) {
   if (_taskRefreshPromise) {
-    if (afterChange) _tasksGeneration++;
+    if (afterChange) _taskReadInvalidated = true;
     return _taskRefreshPromise;
   }
   _taskRefreshPromise = (async () => {
     // 読み込み中にローカル保存が完了したら古い応答を捨て、保存後の状態を取り直す。
     for (let attempt = 0; attempt < 3; attempt++) {
       const generation = _tasksGeneration;
+      _taskReadInvalidated = false;
       let snapshot;
       try {
         snapshot = await _readTaskSnapshot(_taskEtag);
       } catch (error) {
-        if (_tasksGeneration !== generation) continue;
+        if (_taskReadInvalidated || _tasksGeneration !== generation) continue;
         throw error;
       }
-      if (_tasksGeneration !== generation) continue;
+      if (_taskReadInvalidated || _tasksGeneration !== generation) continue;
       if (!snapshot.unchanged) {
         _tasks = _backfillRecurrenceGroupIds(snapshot.tasks.filter(validateTask));
         publish('tasks', _tasks);
@@ -710,13 +720,19 @@ async function createTask(data) {
     return null;
   }
 
+  const generation = _tasksGeneration;
+  const requests = nextTasks.map(task => _api.post("/tasks", task));
   try {
-    const generation = _tasksGeneration;
-    const createdTasks = await Promise.all(nextTasks.map((task) => _api.post("/tasks", task)));
+    const createdTasks = await Promise.all(requests);
     const saved = createdTasks.filter(validateTask);
     await _commitTaskMutation(generation, () => _tasks.push(...saved), saved);
     return createdTasks[0] ?? null;
   } catch (e) {
+    if (requests.length > 1) {
+      // Sibling inserts may still commit after the first failed response.
+      await Promise.allSettled(requests);
+      requestDataRefresh({ tasks: true });
+    }
     throw _strictApiError(translate('ui.01f48f2110'), e);
   }
 }
@@ -1173,15 +1189,33 @@ async function deleteTag(id) {
     await _api.del(`/tags/${id}`);
     _tags = _tags.filter((t) => t.id !== id);
     publish("tags", _tags);
-    // サーバー側で設定内の参照(monthTagOrders/outlookSyncTagId)も取り除かれるため読み直す。
-    await _reloadFromSource("settings");
+    // The database reassigns affected tasks and removes the deleted tag from settings.
+    await Promise.all([refreshTasks({ afterChange: true }), refreshSettings()]);
   } catch (e) {
+    requestDataRefresh({ tasks: true, settings: true });
     return _failStrictApi("tags", translate('ui.fac387348b'), e);
   }
 }
 
 // ── 設定 ─────────────────────────────────────────────
 let _settings = { ...DEFAULT_SETTINGS };
+let _settingsChange = 0;
+
+async function refreshSettings({ nativeChange = false } = {}) {
+  if (nativeChange) _settingsChange++;
+  // A simultaneous save can finish after this GET was issued. Read the committed value again.
+  for (;;) {
+    const previous = _settings;
+    const generation = _settingsChange;
+    const current = _normalizeSettings(await _api.get("/settings"));
+    if (previous !== _settings || generation !== _settingsChange) continue;
+    if (JSON.stringify(previous) !== JSON.stringify(current)) {
+      _settings = current;
+      publish("settings", current, nativeChange ? { nativeChange: true } : undefined);
+    }
+    return;
+  }
+}
 
 function getWorkEnd() {
   return _settings.workEnd;
@@ -1264,9 +1298,15 @@ async function copyTagOrderFromPrevMonth(yearMonth) {
 }
 
 async function updateSettings(patch) {
-  const nextSettings = _normalizeSettings({ ..._settings, ...patch });
+  const previous = _settings;
+  const generation = _settingsChange;
+  const nextSettings = _normalizeSettings({ ...previous, ...patch });
   try {
     const saved = await _api.put("/settings", nextSettings);
+    if (previous !== _settings || generation !== _settingsChange) {
+      await refreshSettings();
+      return;
+    }
     _settings = (saved && typeof saved === "object") ? _normalizeSettings(saved) : _normalizeSettings(nextSettings);
     publish("settings", _settings);
   } catch (e) {
@@ -1409,11 +1449,6 @@ async function init() {
   }
 }
 
-// 変更通知を受け取れなかった場合にも5分ごとに更新の有無を確認する。
-setInterval(() => {
-  refreshTasks().catch(() => {});
-}, 5 * 60 * 1000);
-
 // ── Public API ────────────────────────────────────────
 /**
  * 設定ファイル(settings-transfer.js の parseSettingsImport の結果)を反映する。
@@ -1461,6 +1496,7 @@ export {
   applySettingsImport,
   subscribe,
   refreshTasks,
+  refreshSettings,
   getRuntimeInfo,
   // tasks
   getAllTasks,

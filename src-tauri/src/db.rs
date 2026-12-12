@@ -27,6 +27,7 @@ pub fn migrate(conn: &Connection, current_month: &str) -> Result<()> {
     conn.execute("UPDATE tasks SET local_memo=memo WHERE local_memo IS NULL AND (substr(outlook_occurrence_key,1,7)='tcplus:' OR (outlook_occurrence_key IS NULL AND COALESCE(outlook_series_id,'')=''))", [])?;
     crate::outlook_jobs::migrate(conn)?;
     create_task_revision(conn)?;
+    create_notification_revisions(conn)?;
     add_tags_budget_range_columns(conn)?;
     dedupe_outlook_occurrence_keys(conn)?;
     create_indexes(conn)?;
@@ -50,6 +51,66 @@ fn create_task_revision(conn: &Connection) -> Result<()> {
         END;
         CREATE TRIGGER IF NOT EXISTS tasks_revision_delete AFTER DELETE ON tasks BEGIN
             UPDATE task_revision SET revision = revision + 1 WHERE id = 1;
+        END;",
+    )
+}
+
+// These counters share the task ETag row and advance within the writer's transaction.
+// The jobs panel only depends on the visible job fields and link authorization.
+fn create_notification_revisions(conn: &Connection) -> Result<()> {
+    for column in ["jobs", "settings", "import_generation", "import_activation"] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_revision') WHERE name=?1)",
+            [column], |row| row.get(0),
+        )?;
+        if !exists {
+            conn.execute(&format!("ALTER TABLE task_revision ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), [])?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS jobs_revision_insert AFTER INSERT ON outlook_jobs BEGIN
+            UPDATE task_revision SET jobs=jobs+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS jobs_revision_delete AFTER DELETE ON outlook_jobs BEGIN
+            UPDATE task_revision SET jobs=jobs+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS jobs_revision_update AFTER UPDATE OF task_id,status,operation,payload,last_error,result ON outlook_jobs
+        WHEN OLD.task_id IS NOT NEW.task_id OR OLD.status IS NOT NEW.status OR OLD.operation IS NOT NEW.operation OR OLD.payload IS NOT NEW.payload
+             OR OLD.last_error IS NOT NEW.last_error OR OLD.result IS NOT NEW.result BEGIN
+            UPDATE task_revision SET jobs=jobs+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS links_revision_update AFTER UPDATE OF task_id,sync_enabled,calendar_name ON outlook_links
+        WHEN (OLD.task_id IS NOT NEW.task_id OR OLD.sync_enabled IS NOT NEW.sync_enabled OR OLD.calendar_name IS NOT NEW.calendar_name)
+             AND EXISTS(SELECT 1 FROM outlook_jobs WHERE task_id IN(OLD.task_id,NEW.task_id)) BEGIN
+            UPDATE task_revision SET jobs=jobs+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS links_revision_insert AFTER INSERT ON outlook_links
+        WHEN EXISTS(SELECT 1 FROM outlook_jobs WHERE task_id=NEW.task_id) BEGIN
+            UPDATE task_revision SET jobs=jobs+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS links_revision_delete AFTER DELETE ON outlook_links
+        WHEN EXISTS(SELECT 1 FROM outlook_jobs WHERE task_id=OLD.task_id) BEGIN
+            UPDATE task_revision SET jobs=jobs+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS settings_revision_insert AFTER INSERT ON settings WHEN NEW.key='main' BEGIN
+            UPDATE task_revision SET settings=settings+1,import_generation=import_generation+1,import_activation=import_activation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS settings_revision_delete AFTER DELETE ON settings WHEN OLD.key='main' BEGIN
+            UPDATE task_revision SET settings=settings+1,import_generation=import_generation+1,import_activation=import_activation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS settings_revision_update AFTER UPDATE ON settings
+        WHEN (NEW.key='main' OR OLD.key='main') AND (NEW.key IS NOT OLD.key OR NEW.value IS NOT OLD.value) BEGIN
+            UPDATE task_revision SET settings=settings+1,import_activation=import_activation+(
+                OLD.key IS NOT NEW.key OR
+                (json_type(CASE WHEN json_valid(OLD.value) THEN OLD.value END,'$.outlookAutoSync') IS 'true') IS NOT
+                (json_type(CASE WHEN json_valid(NEW.value) THEN NEW.value END,'$.outlookAutoSync') IS 'true')
+            ),import_generation=import_generation+(
+                OLD.key IS NOT NEW.key OR
+                json_extract(CASE WHEN json_valid(OLD.value) THEN OLD.value END,
+                    '$.outlookAutoSync','$.outlookSyncCalendarName','$.outlookSyncTagId','$.outlookSyncDaysAhead') IS NOT
+                json_extract(CASE WHEN json_valid(NEW.value) THEN NEW.value END,
+                    '$.outlookAutoSync','$.outlookSyncCalendarName','$.outlookSyncTagId','$.outlookSyncDaysAhead')
+            ) WHERE id=1;
         END;",
     )
 }

@@ -344,7 +344,16 @@ pub async fn process_one(state: &crate::api::AppState) -> Result<bool, String> {
         }
         use rusqlite::OptionalExtension;
         let found = conn.query_row(NEXT_PENDING_JOB, [], ClaimedJob::from_row).optional().map_err(|e|e.to_string())?;
-        if let Some(ClaimedJob { id, revision, .. }) = &found { conn.execute("UPDATE outlook_jobs SET status='working',attempts=attempts+1 WHERE task_id=?1 AND revision=?2",params![id,revision]).map_err(|e|e.to_string())?; }
+        if let Some(ClaimedJob { id, revision, .. }) = &found {
+            let claimed = conn.execute(
+                "UPDATE outlook_jobs SET status='working',attempts=attempts+1
+                 WHERE task_id=?1 AND revision=?2 AND status='pending'
+                 AND EXISTS(SELECT 1 FROM outlook_job_status WHERE task_id=?1 AND authorized=1)",
+                params![id,revision],
+            ).map_err(|e| e.to_string())?;
+            if claimed == 0 { return Ok(true); }
+            state.notify.send(crate::data_changes::Changes { jobs: true, ..Default::default() });
+        }
         found
     };
     let Some(ClaimedJob { id,operation,payload,revision,calendar_name,entry_id,store_id,external_key,remote_meta,force,restore_deleted }) = job else { return Ok(false) };
@@ -359,9 +368,15 @@ pub async fn process_one(state: &crate::api::AppState) -> Result<bool, String> {
                     Err(error)=>Err(error)
                 };
                 let conn=state.conn.lock().map_err(|_|"Database lock failed")?;
-                finish_series_job(&conn,&id,revision,&request,result)?;
+                state.notify.record(&conn, || finish_series_job(&conn,&id,revision,&request,result))?;
             },
-            Err(error)=>{let conn=state.conn.lock().map_err(|_|"Database lock failed")?;conn.execute("UPDATE outlook_jobs SET status='failed',last_error=?3 WHERE task_id=?1 AND revision=?2 AND status='working'",params![id,revision,error]).map_err(|e|e.to_string())?;}
+            Err(error) => {
+                let conn = state.conn.lock().map_err(|_| "Database lock failed")?;
+                state.notify.record(&conn, || conn.execute(
+                    "UPDATE outlook_jobs SET status='failed',last_error=?3 WHERE task_id=?1 AND revision=?2 AND status='working'",
+                    params![id,revision,error],
+                )).map_err(|e| e.to_string())?;
+            }
         }
         return Ok(true);
     }
@@ -383,34 +398,36 @@ pub async fn process_one(state: &crate::api::AppState) -> Result<bool, String> {
         Err(error) => Err(error),
     };
     let conn = state.conn.lock().map_err(|_| "Database lock failed")?;
-    // OFF, a newer edit, or an Undo may supersede the claimed operation while it runs.
-    // Never let its completion overwrite the newer link or job state.
-    if !write_is_authorized(&conn,&id,&operation,revision).map_err(|e|e.to_string())? {
-        if operation=="upsert" && let Ok(identity)=&result && let Ok(request)=serde_json::from_str::<WritePayload>(&payload) {
-            recover_first_identity(&conn,&id,&request,identity)?;
-        }
-        return Ok(true);
-    }
-    match result {
-        Ok(identity) => {
-            if operation == "upsert" {
-                conn.execute("UPDATE outlook_links SET entry_id=?2,store_id=?3,remote_meta=?4,source_key=?5,deleted_by_app=0 WHERE task_id=?1",params![id,identity.entry_id,identity.store_id,identity.remote.as_ref().map(|meta|serde_json::to_string(meta).unwrap()),identity.occurrence_key]).map_err(|e|e.to_string())?;
-                conn.execute("UPDATE tasks SET outlook_occurrence_key=?2,outlook_series_id=?3 WHERE id=?1 AND outlook_enabled=1 AND EXISTS(SELECT 1 FROM outlook_links WHERE task_id=?1)",params![id,identity.occurrence_key,identity.series_id]).map_err(|e|e.to_string())?;
-                if let Some(task)=crate::repositories::tasks_get(&conn,&id).map_err(|e|e.to_string())? {
-                    conn.execute("UPDATE outlook_links SET last_task=?2 WHERE task_id=?1",params![id,serde_json::to_string(&task).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
-                    if let Some(remote)=identity.remote.as_ref() {bind_series_siblings(&conn,&task.id,&task.recurrence,remote).map_err(|e|e.to_string())?;}
-                }
+    state.notify.record(&conn, || {
+        // OFF, a newer edit, or an Undo may supersede the claimed operation while it runs.
+        // Never let its completion overwrite the newer link or job state.
+        if !write_is_authorized(&conn,&id,&operation,revision).map_err(|e|e.to_string())? {
+            if operation=="upsert" && let Ok(identity)=&result && let Ok(request)=serde_json::from_str::<WritePayload>(&payload) {
+                recover_first_identity(&conn,&id,&request,identity)?;
             }
-            // Preserve an earlier confirmed deletion across ON/OFF changes
-            // that complete as a no-op. Only a successful restore clears it.
-            if operation=="delete" {conn.execute("UPDATE outlook_links SET deleted_by_app=MAX(deleted_by_app,?2) WHERE task_id=?1",params![id,identity.deleted_existing as i64]).map_err(|e|e.to_string())?;}
-            conn.execute("UPDATE outlook_jobs SET status='done',last_error='',force_write=0 WHERE task_id=?1 AND revision=?2",params![id,revision]).map_err(|e|e.to_string())?;
-            // Keep tombstones for Undo so a changed default calendar cannot redirect
-            // restoration. A task with outlook_enabled=0 never activates the link.
-        },
-        Err(error) => { conn.execute("UPDATE outlook_jobs SET status='failed',last_error=?3 WHERE task_id=?1 AND revision=?2",params![id,revision,error]).map_err(|e|e.to_string())?; },
-    }
-    Ok(true)
+            return Ok(true);
+        }
+        match result {
+            Ok(identity) => {
+                if operation == "upsert" {
+                    conn.execute("UPDATE outlook_links SET entry_id=?2,store_id=?3,remote_meta=?4,source_key=?5,deleted_by_app=0 WHERE task_id=?1",params![id,identity.entry_id,identity.store_id,identity.remote.as_ref().map(|meta|serde_json::to_string(meta).unwrap()),identity.occurrence_key]).map_err(|e|e.to_string())?;
+                    conn.execute("UPDATE tasks SET outlook_occurrence_key=?2,outlook_series_id=?3 WHERE id=?1 AND outlook_enabled=1 AND (outlook_occurrence_key IS NOT ?2 OR outlook_series_id IS NOT ?3) AND EXISTS(SELECT 1 FROM outlook_links WHERE task_id=?1)",params![id,identity.occurrence_key,identity.series_id]).map_err(|e|e.to_string())?;
+                    if let Some(task)=crate::repositories::tasks_get(&conn,&id).map_err(|e|e.to_string())? {
+                        conn.execute("UPDATE outlook_links SET last_task=?2 WHERE task_id=?1",params![id,serde_json::to_string(&task).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
+                        if let Some(remote)=identity.remote.as_ref() {bind_series_siblings(&conn,&task.id,&task.recurrence,remote).map_err(|e|e.to_string())?;}
+                    }
+                }
+                // Preserve an earlier confirmed deletion across ON/OFF changes
+                // that complete as a no-op. Only a successful restore clears it.
+                if operation=="delete" {conn.execute("UPDATE outlook_links SET deleted_by_app=MAX(deleted_by_app,?2) WHERE task_id=?1",params![id,identity.deleted_existing as i64]).map_err(|e|e.to_string())?;}
+                conn.execute("UPDATE outlook_jobs SET status='done',last_error='',force_write=0 WHERE task_id=?1 AND revision=?2",params![id,revision]).map_err(|e|e.to_string())?;
+                // Keep tombstones for Undo so a changed default calendar cannot redirect
+                // restoration. A task with outlook_enabled=0 never activates the link.
+            },
+            Err(error) => { conn.execute("UPDATE outlook_jobs SET status='failed',last_error=?3 WHERE task_id=?1 AND revision=?2",params![id,revision,error]).map_err(|e|e.to_string())?; },
+        }
+        Ok(true)
+    })
 }
 
 #[cfg(test)]

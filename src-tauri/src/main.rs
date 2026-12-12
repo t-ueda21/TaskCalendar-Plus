@@ -10,6 +10,7 @@ mod ai_models;
 mod api;
 mod calendar;
 mod db;
+mod data_changes;
 mod locale;
 mod mcp;
 mod outlook;
@@ -195,73 +196,6 @@ fn set_tray_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> 
 
 struct StaticRoot(std::path::PathBuf);
 
-fn outlook_tasks_changed(result: &serde_json::Value) -> bool {
-    ["added", "updated", "deleted"]
-        .into_iter()
-        .any(|key| result[key].as_u64().is_some_and(|count| count > 0))
-}
-
-#[test]
-fn outlook_refreshes_on_edits_even_when_the_task_count_is_unchanged() {
-    use serde_json::json;
-    assert!(outlook_tasks_changed(&json!({"added": 0, "updated": 1, "deleted": 0})));
-    assert!(outlook_tasks_changed(&json!({"added": 1, "deleted": 1})));
-    assert!(!outlook_tasks_changed(&json!({"added": 0, "updated": 0, "deleted": 0, "skipped": 2})));
-}
-
-// 自動同期を無効にしている間は、共有DBで設定だけを確認する。
-async fn outlook_auto_sync_loop(
-    base_url: String,
-    api_token: String,
-    conn: Arc<Mutex<rusqlite::Connection>>,
-    app: tauri::AppHandle,
-) {
-    let mut client = None;
-    loop {
-        let settings = conn.lock().ok().and_then(|db| repositories::settings_get(&db).ok().flatten());
-        let Some(settings) = settings.filter(|s| s.get("outlookAutoSync").and_then(|v| v.as_bool()) == Some(true)) else {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            continue;
-        };
-
-        let interval_min = settings
-            .get("outlookAutoSyncIntervalMin")
-            .and_then(|v| v.as_f64())
-            .map(|n| n.max(1.0) as u64)
-            .unwrap_or(10);
-
-        match client.get_or_insert_with(reqwest::Client::new)
-            .post(format!("{base_url}/api/outlook/auto-sync"))
-            .header(api::API_TOKEN_HEADER, &api_token)
-            .header("Content-Type", "application/json")
-            .body("{}")
-            .send()
-            .await
-        {
-            Ok(res) => {
-                if res.status().is_success()
-                    && let Ok(result) = res.json::<serde_json::Value>().await
-                    && outlook_tasks_changed(&result)
-                {
-                    println!(
-                        "[Outlook] auto-sync: {} added, {} updated, {} deleted",
-                        result["added"], result["updated"], result["deleted"]
-                    );
-                    let changes = serde_json::json!({"tasks": true});
-                    if let Err(error) = app.emit_to("main", "tcplus:data-changed", changes) {
-                        eprintln!("[Outlook] auto-sync notification failed: {error}");
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(interval_min * 60)).await;
-            }
-            Err(e) => {
-                eprintln!("[Outlook] auto-sync error: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            }
-        }
-    }
-}
-
 fn main() {
     let mut context = tauri::generate_context!();
     if let Some(directory) = std::env::var_os("TCPLUS_DATA_DIR") {
@@ -351,7 +285,17 @@ fn main() {
                 let _ = window.set_icon(icon);
             }
 
+            // Register before making the connection available to the API or either worker.
+            let (monitor, outbound, imports) = data_changes::Monitor::subscribe(&conn)
+                .expect("subscribe to database changes");
+            let event_app = app_handle.clone();
+            let notify = data_changes::Notifier::new(move |change| {
+                if let Err(error) = event_app.emit_to("main", "tcplus:data-changed", change) {
+                    eprintln!("[data-changed] {error}");
+                }
+            });
             let conn = Arc::new(Mutex::new(conn));
+            tauri::async_runtime::spawn(monitor.run(conn.clone(), notify.clone()));
             app.manage(updater::UpdateState::new(
                 Arc::clone(&conn),
                 data_dir.clone(),
@@ -404,6 +348,7 @@ fn main() {
             let state = api::AppState {
                 os_locale,
                 conn,
+                notify,
                 static_root,
                 proposals: Default::default(),
                 claude_command: std::env::var_os("TCPLUS_CLAUDE_PATH")
@@ -414,9 +359,18 @@ fn main() {
             // Isolated diagnostic/E2E data must never write to the user's real
             // calendar. Live testing can opt in only with a dedicated test calendar.
             if std::env::var_os("TCPLUS_DATA_DIR").is_none() || std::env::var("TCPLUS_ALLOW_EXTERNAL_SYNC").as_deref() == Ok("1") {
-                tauri::async_runtime::spawn(outlook_jobs::run_worker(state.clone()));
+                tauri::async_runtime::spawn(outlook_jobs::run_worker(state.clone(), outbound));
             }
-            let auto_sync_conn = Arc::clone(&state.conn);
+            let import_state = state.clone();
+            tauri::async_runtime::spawn(data_changes::run_imports(imports, move || {
+                let state = import_state.clone();
+                async move {
+                    let response = api::outlook_auto_sync(axum::extract::State(state)).await;
+                    if !response.status().is_success() {
+                        eprintln!("[Outlook] auto-sync: {}", response.status());
+                    }
+                }
+            }));
             let router = api::build_router(state);
 
             tauri::async_runtime::spawn(async move {
@@ -433,14 +387,6 @@ fn main() {
                         .navigate(url)
                         .expect("navigate main window to http server");
                 }
-
-                // Outlook自動同期ループを起動する。
-                tauri::async_runtime::spawn(outlook_auto_sync_loop(
-                    format!("http://127.0.0.1:{port}"),
-                    api_token,
-                    auto_sync_conn,
-                    app_handle,
-                ));
 
                 axum::serve(listener, router)
                     .await

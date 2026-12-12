@@ -60,10 +60,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Test failed: $($_.Name)" }
           }
 
-      - name: Build native app for AI work-time verification
+      - name: Build native app for WebView2 verification
         run: cargo build --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Native AI work-time flow without a model account
+      - name: Native AI work-time and Outlook change notifications
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -85,6 +85,11 @@ jobs:
             }
             node scripts/e2e-ai-worktime.mjs
             if ($LASTEXITCODE -ne 0) { throw 'Native AI work-time verification failed' }
+            $env:TCPLUS_OUTLOOK_NATIVE_DATA = Join-Path $env:RUNNER_TEMP ('taskcalendar-outlook-' + [guid]::NewGuid())
+            Set-ItemProperty -LiteralPath (Join-Path $base 'UserDataFolder') -Name 'taskcalendar-plus.exe' -Value (Join-Path $env:TCPLUS_OUTLOOK_NATIVE_DATA 'webview2')
+            Set-ItemProperty -LiteralPath (Join-Path $base 'AdditionalBrowserArguments') -Name 'taskcalendar-plus.exe' -Value '--remote-debugging-port=9491 --proxy-server=http://127.0.0.1:9'
+            node scripts/e2e-outlook-change-notices.mjs
+            if ($LASTEXITCODE -ne 0) { throw 'Native Outlook change notification verification failed' }
           } finally {
             foreach ($old in $previous) {
               if ($old.Exists) {

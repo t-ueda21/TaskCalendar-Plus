@@ -156,15 +156,10 @@ export function init(rootElement) {
   root.addEventListener('keydown', handleDateKey);
   query('future').addEventListener('change', event => { state.includeFuture = event.target.checked; render(); });
   for (const channel of ['tasks','tags']) Store.subscribe(channel, () => { invalidate(); render(); });
-  Store.subscribe('settings', () => {
-    state.preferences = normalizeSummaryPreferences(Store.getSettings().summaryPreferences);
-    invalidate(); render();
-  });
   wireSettingsDialog(document.querySelector('[data-settings-dialog]'), Store, {
     triggerRoot:root,
     getTagMgrSeedDate:() => new Date(`${String(state.year).padStart(4,'0')}-${String(state.month).padStart(2,'0')}-01T12:00:00`),
     getWeatherLocationOptions,
-    onAfterSave:() => { invalidate(); render(); },
   });
   // A single lifetime timer handles JST midnight without changing a user-selected period.
   let lastToday = today;
@@ -172,6 +167,11 @@ export function init(rootElement) {
     const current = todayInJst();
     if (current !== lastToday) { lastToday = current; invalidate(); render(); }
   }, 60000);
+}
+
+export function applySettings({ summaryPreferences }) {
+  state.preferences = normalizeSummaryPreferences(summaryPreferences);
+  invalidate(); render();
 }
 
 export function activate() {

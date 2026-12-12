@@ -236,10 +236,19 @@ pub fn apply(conn: &Connection, observations: &[Observation]) -> rusqlite::Resul
                         params![track.id, now],
                     )?;
                 }
-                tx.execute("UPDATE tasks SET outlook_enabled=?6,outlook_occurrence_key=?2,outlook_series_id=?3,outlook_calendar_ref=?4,meeting_url=?5 WHERE id=?1",params![track.id,event.outlook_occurrence_key,event.outlook_series_id,identity.calendar,event.meeting_url,if current.task_revision.is_some(){current.enabled as i64}else{current.subscribed as i64}])?;
-                tx.execute("UPDATE outlook_links SET calendar_name=?2,entry_id=?3,store_id=?4,remote_meta=?5,source_key=?6,deleted_by_app=0 WHERE task_id=?1",params![track.id,identity.calendar,identity.entry_id,identity.store_id,serde_json::to_string(identity).unwrap(),event.outlook_occurrence_key])?;
-                if let Some(saved)=crate::repositories::tasks_get(tx,&track.id)?{tx.execute("UPDATE outlook_links SET last_task=?2 WHERE task_id=?1",params![track.id,serde_json::to_string(&saved).unwrap()])?;}
-                tx.execute("UPDATE outlook_jobs SET operation='upsert',status='done',last_error='',force_write=0 WHERE task_id=?1",params![track.id])?;
+                tx.execute(
+                    "UPDATE tasks SET outlook_enabled=?6,outlook_occurrence_key=?2,outlook_series_id=?3,outlook_calendar_ref=?4,meeting_url=?5
+                     WHERE id=?1 AND (outlook_enabled IS NOT ?6 OR outlook_occurrence_key IS NOT ?2 OR outlook_series_id IS NOT ?3
+                         OR outlook_calendar_ref IS NOT ?4 OR meeting_url IS NOT ?5)",
+                    params![track.id,event.outlook_occurrence_key,event.outlook_series_id,identity.calendar,event.meeting_url,
+                        if current.task_revision.is_some(){current.enabled as i64}else{current.subscribed as i64}],
+                )?;
+                tx.execute("UPDATE outlook_links SET calendar_name=?2,entry_id=?3,store_id=?4,remote_meta=?5,source_key=?6,deleted_by_app=0
+                    WHERE task_id=?1 AND (calendar_name IS NOT ?2 OR entry_id IS NOT ?3 OR store_id IS NOT ?4
+                        OR remote_meta IS NOT ?5 OR source_key IS NOT ?6 OR deleted_by_app<>0)",params![track.id,identity.calendar,identity.entry_id,identity.store_id,serde_json::to_string(identity).unwrap(),event.outlook_occurrence_key])?;
+                if let Some(saved)=crate::repositories::tasks_get(tx,&track.id)?{tx.execute("UPDATE outlook_links SET last_task=?2 WHERE task_id=?1 AND last_task IS NOT ?2",params![track.id,serde_json::to_string(&saved).unwrap()])?;}
+                tx.execute("UPDATE outlook_jobs SET operation='upsert',status='done',last_error='',force_write=0
+                    WHERE task_id=?1 AND (operation<>'upsert' OR status<>'done' OR last_error<>'' OR force_write<>0)",params![track.id])?;
             }
             RemoteState::Unknown(_) => unreachable!(),
         }
@@ -315,6 +324,18 @@ mod tests {
             "done"
         );
     }
+    #[test]
+    fn identical_remote_snapshot_leaves_the_task_revision_unchanged() {
+        let (conn, track) = fixture("done");
+        apply(&conn, &[changed(track)]).unwrap();
+        let revision = crate::repositories::tasks_revision(&conn).unwrap();
+        let fresh = capture(&conn).unwrap().remove(0);
+        let writes = conn.total_changes();
+        assert_eq!(apply(&conn, &[changed(fresh)]).unwrap().updated, 0);
+        assert_eq!(crate::repositories::tasks_revision(&conn).unwrap(), revision);
+        assert_eq!(conn.total_changes(), writes);
+    }
+
     #[test]
     fn confirmed_remote_removal_deletes_locally_without_outbound_delete() {
         let (conn, track) = fixture("done");
@@ -759,13 +780,21 @@ pub(super) fn observe(
 pub fn same_calendar(a: &str, b: &str) -> bool {
     calendars::same_calendar(a, b)
 }
+
+#[cfg(test)]
 pub fn synchronize(
-    conn: &Connection,
-    snapshot: &OutlookSnapshot,
-    tag: &str,
-    expected_revision: i64,
+    conn: &Connection, snapshot: &OutlookSnapshot, tag: &str, expected_revision: i64,
+) -> rusqlite::Result<Value> {
+    synchronize_snapshot(conn, snapshot, tag, expected_revision, None)
+}
+
+pub fn synchronize_snapshot(
+    conn: &Connection, snapshot: &OutlookSnapshot, tag: &str, expected_revision: i64, automatic_generation: Option<i64>,
 ) -> rusqlite::Result<Value> {
     let tx = conn.unchecked_transaction()?;
+    if let Some(generation) = automatic_generation && crate::data_changes::import_generation(&tx)? != generation {
+        return Ok(json!({"success":true, "superseded":true}));
+    }
     let import_is_current = crate::repositories::tasks_revision(&tx)? == expected_revision;
     let mut result = apply(&tx, &snapshot.observations)?;
     result.warnings.extend(snapshot.warnings.clone());
