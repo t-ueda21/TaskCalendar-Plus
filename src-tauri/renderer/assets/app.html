@@ -512,10 +512,8 @@
         <section class="settingsTabPanel" data-settings-tab-panel="outlook" hidden="" id="settings-panel-outlook" role="tabpanel" aria-labelledby="settings-tab-outlook">
           <div class="settingsPageHeading"><h2>Outlook</h2><p data-i18n="settings.description.outlook">予定の取得、登録、自動同期を設定します。</p></div>
           <section class="settingsSection">
-            <div class="settingsSectionLabel"><span data-i18n="ui.f4e1929b88">Outlook同期</span></div>
-            <div class="settingsSectionSub"><span data-i18n="ui.b52e6dbf56">取得する予定表・期間・タグを選択します。</span></div>
             <div class="outlookCalendarPicker" data-outlook-calendar-picker="source">
-              <div class="settingsInlineRow settingsModelRow"><label for="cfg-outlook-source-select" data-i18n="outlook.sourceCalendar">取得元の予定表</label><select id="cfg-outlook-source-select" aria-describedby="cfg-outlook-source-status"></select><button class="btn" type="button" data-calendar-refresh><span data-i18n="ui.90e07be37c">再取得</span></button></div>
+              <div class="settingsInlineRow settingsModelRow"><label for="cfg-outlook-source-select" data-i18n="outlook.sourceCalendar">取得元の予定表</label><select id="cfg-outlook-source-select" aria-describedby="cfg-outlook-source-status"></select><button class="btn" type="button" data-calendar-refresh><span data-i18n="outlook.refreshList">一覧を再取得</span></button></div>
               <input type="text" name="outlookCalendarName" value="Calendar" hidden aria-label="取得元の予定表" data-i18n-attrs="aria-label=outlook.sourceCalendar" placeholder="例: 予定表">
               <p class="settingsTagHint" id="cfg-outlook-source-status" data-calendar-status role="status" aria-live="polite"></p>
             </div>
@@ -541,19 +539,6 @@
         <button type="button" class="btn" data-outlook-preset="view"><span data-i18n="ui.f0e6373b53">表示中の週</span></button></div>
               <p class="settingsTagHint"><span data-i18n="ui.b664d9fc8a">終了日を含みます。過去の予定も取得できます（最大366日）。自動同期は現在時刻以降を取得します。</span></p>
             </div>
-            <section class="settingsSection outlookWriteSettings">
-              <div class="settingsSectionLabel"><span data-i18n="ui.c12faa89d1">Outlookへの登録</span></div>
-              <label class="uiToggle"><input type="checkbox" name="outlookWriteEnabled" class="uiToggleInput" role="switch" aria-describedby="outlook-write-gate-hint"><span class="themeToggleTrack" aria-hidden="true"><span class="themeToggleThumb"></span></span><span class="themeToggleLabel" data-i18n="outlook.writeEnabled">CalendarからOutlookへの送信を有効にする</span></label>
-              <p class="settingsTagHint" id="outlook-write-gate-hint" data-i18n="outlook.writeGateHint">初期設定はOFFです。ONにすると、タスクごとにONにした予定の変更を送信します。OFFでもOutlookからの取得は続けられます。</p>
-              <label class="uiToggle"><input type="checkbox" name="outlookWriteDefault" class="uiToggleInput" role="switch"><span class="themeToggleTrack" aria-hidden="true"><span class="themeToggleThumb"></span></span><span class="themeToggleLabel"><span data-i18n="ui.1b26386d86">新しいタスクをOutlookへ登録する（既定）</span></span></label>
-              <div class="outlookCalendarPicker" data-outlook-calendar-picker="target">
-              <div class="settingsInlineRow settingsModelRow"><label for="cfg-outlook-target-select" data-i18n="ui.d245315c64">登録先の予定表</label><select id="cfg-outlook-target-select" aria-describedby="cfg-outlook-target-status"></select><button class="btn" type="button" data-calendar-refresh><span data-i18n="ui.90e07be37c">再取得</span></button></div>
-              <input type="text" name="outlookWriteCalendarName" value="Calendar" hidden aria-label="登録先の予定表" data-i18n-attrs="aria-label=ui.d245315c64" placeholder="例: 予定表">
-              <p class="settingsTagHint" id="cfg-outlook-target-status" data-calendar-status role="status" aria-live="polite"></p>
-            </div>
-              <p class="settingsTagHint"><span data-i18n="ui.c9a457f008">タスクごとに登録するか選べます。連携した予定の編集・削除も反映します。</span></p>
-              <div data-outlook-jobs="" role="status" aria-live="polite"></div>
-            </section>
             <div class="settingsSyncBar">
               <div class="settingsSyncOptions">
                 <label class="uiToggle" data-setting-toggle="outlookAutoSync"><input class="uiToggleInput" type="checkbox" role="switch" name="outlookAutoSync"><span class="themeToggleTrack" aria-hidden="true"><span class="themeToggleThumb"></span></span><span class="themeToggleLabel"><span data-i18n="ui.da6586a967">自動同期</span></span></label>
@@ -565,6 +550,19 @@
             </div>
             <p class="settingsOutlookStatus" data-outlook-sync-status="" role="status"></p>
           </section>
+          <details class="settingsSection outlookWriteSettings">
+            <summary><span data-i18n="ui.c12faa89d1">Outlookへの登録</span></summary>
+            <label class="uiToggle"><input type="checkbox" name="outlookWriteEnabled" class="uiToggleInput" role="switch" aria-describedby="outlook-write-gate-hint"><span class="themeToggleTrack" aria-hidden="true"><span class="themeToggleThumb"></span></span><span class="themeToggleLabel" data-i18n="outlook.writeEnabled">CalendarからOutlookへの送信を有効にする</span></label>
+            <p class="settingsTagHint" id="outlook-write-gate-hint" data-i18n="outlook.writeGateHint">初期設定はOFFです。ONにすると、タスクごとにONにした予定の変更を送信します。OFFでもOutlookからの取得は続けられます。</p>
+            <label class="uiToggle"><input type="checkbox" name="outlookWriteDefault" class="uiToggleInput" role="switch"><span class="themeToggleTrack" aria-hidden="true"><span class="themeToggleThumb"></span></span><span class="themeToggleLabel"><span data-i18n="ui.1b26386d86">新しいタスクをOutlookへ登録する（既定）</span></span></label>
+            <div class="outlookCalendarPicker" data-outlook-calendar-picker="target">
+              <div class="settingsInlineRow settingsModelRow"><label for="cfg-outlook-target-select" data-i18n="ui.d245315c64">登録先の予定表</label><select id="cfg-outlook-target-select" aria-describedby="cfg-outlook-target-status"></select><button class="btn" type="button" data-calendar-refresh><span data-i18n="outlook.refreshList">一覧を再取得</span></button></div>
+              <input type="text" name="outlookWriteCalendarName" value="Calendar" hidden aria-label="登録先の予定表" data-i18n-attrs="aria-label=ui.d245315c64" placeholder="例: 予定表">
+              <p class="settingsTagHint" id="cfg-outlook-target-status" data-calendar-status role="status" aria-live="polite"></p>
+            </div>
+            <p class="settingsTagHint"><span data-i18n="ui.c9a457f008">タスクごとに登録するか選べます。連携した予定の編集・削除も反映します。</span></p>
+            <div data-outlook-jobs="" role="status" aria-live="polite"></div>
+          </details>
         </section>
 
         <section class="settingsTabPanel" data-settings-tab-panel="data" hidden="" id="settings-panel-data" role="tabpanel" aria-labelledby="settings-tab-data">
@@ -956,8 +954,8 @@
 <div class="right">
         <button class="btn toolbarIconButton" type="button" data-sidebar-toggle title="サイドバーを折りたたむ" aria-label="サイドバーを折りたたむ" aria-expanded="true" data-i18n-attrs="title=ui.cd3379e939;aria-label=ui.cd3379e939"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path data-sidebar-chevron d="m16 9-3 3 3 3"/></svg><span><span data-i18n="ui.f513806c22">サイド</span></span></button>
         <div class="toolbarActions" aria-label="アプリの操作" data-i18n-attrs="aria-label=ui.4b7e8feb2b">
-          <button class="btn toolbarIconButton" type="button" data-outlook-open title="Outlook予定の取得画面を開く" aria-label="Outlook予定の取得画面を開く" data-i18n-attrs="title=ui.bb01c85f87;aria-label=ui.bb01c85f87"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3v4m10-4v4M3 10h18M12 12v7m-3-3 3 3 3-3"/><rect x="3" y="5" width="18" height="17" rx="2"/></svg><span><span data-i18n="ui.03ecfee0d0">取得</span></span></button>
-          <button class="btn toolbarIconButton toolbarUpdateButton" type="button" data-update-open data-update-entry title="アプリの更新を確認" aria-label="アプリの更新を確認" data-i18n-attrs="title=ui.c8e005d218;aria-label=ui.c8e005d218"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg><span><span data-i18n="ui.3055a035f0">更新</span></span></button>
+          <button class="btn toolbarIconButton" type="button" data-outlook-open title="Outlook予定の取得画面を開く" aria-label="Outlook予定の取得画面を開く" data-i18n-attrs="title=ui.bb01c85f87;aria-label=ui.bb01c85f87"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3v4m10-4v4M3 10h18M12 12v7m-3-3 3 3 3-3"/><rect x="3" y="5" width="18" height="17" rx="2"/></svg><span>Outlook</span></button>
+          <button class="btn toolbarIconButton toolbarUpdateButton" type="button" data-update-open data-update-entry title="アプリの更新を確認" aria-label="アプリの更新を確認" data-i18n-attrs="title=ui.c8e005d218;aria-label=ui.c8e005d218"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg><span><span data-i18n="ui.3055a035f0">アプリ更新</span></span></button>
         </div>
             <button class="btn toolbarIconButton" type="button" aria-label="設定" data-settings-btn data-i18n-attrs="aria-label=ui.0d8619aae0"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.05 4.89 L10.27 4.50 L9.92 2.22 L14.08 2.22 L13.73 4.50 L14.95 4.89 L14.95 4.89 L16.08 5.47 L17.45 3.61 L20.39 6.55 L18.53 7.92 L19.11 9.05 L19.11 9.05 L19.50 10.27 L21.78 9.92 L21.78 14.08 L19.50 13.73 L19.11 14.95 L19.11 14.95 L18.53 16.08 L20.39 17.45 L17.45 20.39 L16.08 18.53 L14.95 19.11 L14.95 19.11 L13.73 19.50 L14.08 21.78 L9.92 21.78 L10.27 19.50 L9.05 19.11 L9.05 19.11 L7.92 18.53 L6.55 20.39 L3.61 17.45 L5.47 16.08 L4.89 14.95 L4.89 14.95 L4.50 13.73 L2.22 14.08 L2.22 9.92 L4.50 10.27 L4.89 9.05 L4.89 9.05 L5.47 7.92 L3.61 6.55 L6.55 3.61 L7.92 5.47 L9.05 4.89Z M12 8.6a3.4 3.4 0 1 0 0 6.8a3.4 3.4 0 1 0 0-6.8Z" fill="currentColor" fill-rule="evenodd" stroke="none"/></svg><span><span data-i18n="ui.0d8619aae0">設定</span></span></button>
           </div>

@@ -23,7 +23,7 @@ mod updater;
 use std::sync::{Arc, Mutex};
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 // AIは Claude Code / Codex または Ollama / LM Studio を使う(aiProvider で選ぶ)。CLI実行ファイルは
@@ -195,11 +195,26 @@ fn set_tray_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> 
 
 struct StaticRoot(std::path::PathBuf);
 
+fn outlook_tasks_changed(result: &serde_json::Value) -> bool {
+    ["added", "updated", "deleted"]
+        .into_iter()
+        .any(|key| result[key].as_u64().is_some_and(|count| count > 0))
+}
+
+#[test]
+fn outlook_refreshes_on_edits_even_when_the_task_count_is_unchanged() {
+    use serde_json::json;
+    assert!(outlook_tasks_changed(&json!({"added": 0, "updated": 1, "deleted": 0})));
+    assert!(outlook_tasks_changed(&json!({"added": 1, "deleted": 1})));
+    assert!(!outlook_tasks_changed(&json!({"added": 0, "updated": 0, "deleted": 0, "skipped": 2})));
+}
+
 // 自動同期を無効にしている間は、共有DBで設定だけを確認する。
 async fn outlook_auto_sync_loop(
     base_url: String,
     api_token: String,
     conn: Arc<Mutex<rusqlite::Connection>>,
+    app: tauri::AppHandle,
 ) {
     let mut client = None;
     loop {
@@ -224,11 +239,17 @@ async fn outlook_auto_sync_loop(
             .await
         {
             Ok(res) => {
-                if let Ok(result) = res.json::<serde_json::Value>().await {
-                    let added = result.get("added").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let deleted = result.get("deleted").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if added > 0 || deleted > 0 {
-                        println!("[Outlook] auto-sync: +{added} added, -{deleted} deleted");
+                if res.status().is_success()
+                    && let Ok(result) = res.json::<serde_json::Value>().await
+                    && outlook_tasks_changed(&result)
+                {
+                    println!(
+                        "[Outlook] auto-sync: {} added, {} updated, {} deleted",
+                        result["added"], result["updated"], result["deleted"]
+                    );
+                    let changes = serde_json::json!({"tasks": true});
+                    if let Err(error) = app.emit_to("main", "tcplus:data-changed", changes) {
+                        eprintln!("[Outlook] auto-sync notification failed: {error}");
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(interval_min * 60)).await;
@@ -418,6 +439,7 @@ fn main() {
                     format!("http://127.0.0.1:{port}"),
                     api_token,
                     auto_sync_conn,
+                    app_handle,
                 ));
 
                 axum::serve(listener, router)

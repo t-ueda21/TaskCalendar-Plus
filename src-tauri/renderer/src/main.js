@@ -144,11 +144,32 @@ function _renderQuickLinks() {
   nav.hidden = links.length === 0;
 }
 
+async function initializeStore() {
+  // Subscribe before reading SQLite. An automatic import may commit during startup.
+  let ready = false;
+  let pending = false;
+  const refresh = () => Store.refreshTasks({ afterChange: true })
+    .catch(error => console.warn('[Outlook] Could not refresh tasks', error));
+  try {
+    const unlisten = await window.__TAURI__?.event?.listen('tcplus:data-changed', ({ payload }) => {
+      if (!payload?.tasks) return;
+      if (!ready) { pending = true; return; }
+      void refresh();
+    });
+    if (unlisten) window.addEventListener('pagehide', () => unlisten(), { once: true });
+  } catch (error) {
+    console.warn('[Outlook] Unable to subscribe to automatic imports', error);
+  }
+  await Store.init();
+  ready = true;
+  if (pending) await refresh();
+}
+
 async function bootstrap() {
   try {
     mountViewTemplates();
     await window.tcplusUiPreferences?.ready;
-    await Store.init();
+    await initializeStore();
     const { osLocale } = Store.getRuntimeInfo();
     let appliedLocale;
     const syncLanguage = ({ uiLanguage }) => {

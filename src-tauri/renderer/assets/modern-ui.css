@@ -103,6 +103,31 @@ dialog.settingsDialog.settingsPages[open] { display: grid; }
 .settingsPages .settingsInlineRow > label, .settingsPages .settingsInlineLabel { color: var(--text); }
 .settingsPages .settingsInlineRow select, .settingsPages .settingsInlineRow input { min-height: 34px; }
 .settingsPages .settingsSection .settingsSection { margin-top: 4px; background: var(--panel); }
+.settingsPages .outlookWriteSettings { padding-block: 0; }
+.outlookWriteSettings:not([open]) { gap: 0; }
+.outlookWriteSettings > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.outlookWriteSettings > summary::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.outlookWriteSettings[open] > summary { border-bottom: 1px solid var(--border); }
+.outlookWriteSettings[open] > summary::after { transform: rotate(225deg); }
+.outlookWriteSettings > summary:is(:hover, :focus-visible) { color: var(--accent-strong); }
+.outlookWriteSettings > summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .settingsPages .settingsFeatureCard { border: 0; border-radius: 0; background: transparent; box-shadow: none; padding: 8px 0; }
 .settingsPages input, .settingsPages select, .settingsPages textarea { max-width: 100%; }
 .settingsPages :is(select, textarea, input[type="text"], input[type="url"], input[type="number"], input[type="date"], input[type="time"]) { border-color: var(--border-strong); }

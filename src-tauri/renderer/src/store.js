@@ -294,11 +294,11 @@ function _backfillRecurrenceGroupIds(tasks) {
 }
 
 async function _reloadFromSource(channel = "all") {
-  if (channel === "tasks") return _refreshTaskSnapshot();
+  if (channel === "tasks") return refreshTasks();
   if (_syncReloading) return;
   _syncReloading = true;
   try {
-    if (channel === "all") await _refreshTaskSnapshot();
+    if (channel === "all") await refreshTasks();
     if (channel === "all" || channel === "tags") {
       const tags = await _api.get("/tags");
       _tags = Array.isArray(tags) ? tags.filter(validateTag) : [];
@@ -397,20 +397,30 @@ async function _readTaskSnapshot(etag = null) {
   return { tasks, etag: res.headers?.get('ETag') ?? null, unchanged: false };
 }
 
-function _refreshTaskSnapshot() {
-  if (_taskRefreshPromise) return _taskRefreshPromise;
+// A completed Outlook import makes any GET started before it stale, including a 304.
+function refreshTasks({ afterChange = false } = {}) {
+  if (_taskRefreshPromise) {
+    if (afterChange) _tasksGeneration++;
+    return _taskRefreshPromise;
+  }
   _taskRefreshPromise = (async () => {
     // 読み込み中にローカル保存が完了したら古い応答を捨て、保存後の状態を取り直す。
     for (let attempt = 0; attempt < 3; attempt++) {
       const generation = _tasksGeneration;
-      const snapshot = await _readTaskSnapshot(_taskEtag);
+      let snapshot;
+      try {
+        snapshot = await _readTaskSnapshot(_taskEtag);
+      } catch (error) {
+        if (_tasksGeneration !== generation) continue;
+        throw error;
+      }
       if (_tasksGeneration !== generation) continue;
       if (!snapshot.unchanged) {
         _tasks = _backfillRecurrenceGroupIds(snapshot.tasks.filter(validateTask));
         publish('tasks', _tasks);
         _taskEtag = snapshot.etag;
       }
-      return;
+      return !snapshot.unchanged;
     }
     throw new Error(translate('ui.a384f9463f'));
   })().finally(() => { _taskRefreshPromise = null; });
@@ -424,7 +434,7 @@ async function _commitTaskMutation(generation, apply, changedTasks) {
     // 保存応答より先に再取得や別の保存が完了した場合、古い配列へ追加・上書きしない。
     _taskEtag = null;
     _invalidateTaskIndex();
-    await _refreshTaskSnapshot();
+    await refreshTasks();
   } else {
     apply();
     publish('tasks', _tasks, changedTasks);
@@ -1399,12 +1409,7 @@ async function init() {
   }
 }
 
-// タスクデータをサーバーから再取得する(AIタブなど別ページからの呼び出し用)
-async function refreshTasks() {
-  await _reloadFromSource("tasks");
-}
-
-// 5分ごとにタスクをリフレッシュ(自動同期で追加されたタスクを画面に反映)
+// 変更通知を受け取れなかった場合にも5分ごとに更新の有無を確認する。
 setInterval(() => {
   refreshTasks().catch(() => {});
 }, 5 * 60 * 1000);

@@ -31,7 +31,7 @@ import { applyUiColor, populateUiColor, readUiColor, wireUiColorPicker } from ".
 import { LANGUAGES, t as translate, applyTranslations, th as translateHtml } from './i18n.js';
 import { readPersonalization, populatePersonalization } from "./ai-personalization.js";
 import { populateOutlookCalendars, loadOutlookCalendars } from "./outlook-calendar-picker.js";
-import { wireOutlookSync as wireOutlookSyncV3 } from "./outlook-settings.js";
+import { wireOutlookSync } from "./outlook-settings.js";
 import { wireTransferUi } from "./transfer-ui.js";
 import { showAppAlert, showAppConfirm } from './app-dialogs.js';
 
@@ -481,7 +481,10 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
   bindCompanyHolidayImport(settingsDialog);
   wireTransferUi(settingsDialog, Store, { downloadJsonFile, describeSensitiveImportSettings });
   wireAiProviderSettings(settingsDialog);
-  wireOutlookSyncV3(settingsDialog, Store, { getTagMgrMonth: () => _tagMgrMonth, getSelectedDate: () => getConfig().getTagMgrSeedDate?.() ?? new Date() });
+  const outlookSync = wireOutlookSync(settingsDialog, Store, {
+    getTagMgrMonth: () => _tagMgrMonth,
+    getSelectedDate: () => getConfig().getTagMgrSeedDate?.() ?? new Date(),
+  });
 
   const pageControl = wireSettingsPages(settingsDialog);
 
@@ -588,7 +591,7 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
       outlookAutoSync: Boolean(settingsDialog.querySelector("[name='outlookAutoSync']")?.checked),
       outlookWriteEnabled: Boolean(settingsDialog.querySelector('[name="outlookWriteEnabled"]')?.checked),
       outlookWriteDefault: Boolean(settingsDialog.querySelector('[name="outlookWriteDefault"]')?.checked),
-      outlookSyncCalendarName: settingsDialog.querySelector('[name="outlookCalendarName"]')?.value.trim() || 'Calendar',
+      ...outlookSync.readSettings(),
       outlookWriteCalendarName: settingsDialog.querySelector('[name="outlookWriteCalendarName"]')?.value || 'Calendar',
       outlookAutoSyncIntervalMin: Number(settingsDialog.querySelector("[name='outlookAutoSyncIntervalMin']")?.value) || 10,
       trayEnabled: Boolean(settingsDialog.querySelector("[name='trayEnabled']")?.checked),
@@ -646,11 +649,9 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
     const intervalEl = settingsDialog.querySelector("[name='outlookAutoSyncIntervalMin']");
     if (intervalEl) intervalEl.value = String(s.outlookAutoSyncIntervalMin || 10);
     syncSettingToggles();
-    const calEl = settingsDialog.querySelector("[name='outlookCalendarName']");
-    if (calEl) calEl.value = s.outlookSyncCalendarName || 'Calendar';
+    _tagMgrMonth = formatYearMonth(getTagMgrSeedDate ? getTagMgrSeedDate() : new Date());
+    outlookSync.populate(s);
     populateOutlookCalendars(settingsDialog);
-    const daysEl2 = settingsDialog.querySelector("[name='outlookDays']");
-    if (daysEl2) daysEl2.value = String(s.outlookSyncDaysAhead || daysEl2.value);
     const trayEnabledEl = settingsDialog.querySelector("[name='trayEnabled']");
     if (trayEnabledEl) trayEnabledEl.checked = Boolean(s.trayEnabled);
     const startMinimizedEl = settingsDialog.querySelector("[name='startMinimizedToTray']");
@@ -668,7 +669,6 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
       }
     }
     pageControl.activate(initialPage || "display");
-    _tagMgrMonth = formatYearMonth(getTagMgrSeedDate ? getTagMgrSeedDate() : new Date());
     renderTagManager();
     settingsDialog.showModal();
     requestAnimationFrame(() => {
@@ -709,7 +709,7 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
 
   settingsDialog.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
-    if (e.target.closest("button")) return;
+    if (e.target.closest("button, summary")) return;
     if (e.target instanceof HTMLTextAreaElement) return;
     if (e.target.closest("[data-tag-list]")) {
       e.preventDefault();
