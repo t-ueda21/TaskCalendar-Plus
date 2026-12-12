@@ -407,15 +407,23 @@ async function _readTaskSnapshot(etag = null) {
 }
 
 // True when subscribers received a new snapshot. A committed change invalidates an older in-flight read.
-function refreshTasks(options) {
-  if (options !== undefined && options.afterChange) _taskReadInvalidated = true;
-  if (_taskRefreshPromise) return _taskRefreshPromise;
+function refreshTasks({ afterChange = false } = {}) {
+  if (_taskRefreshPromise) {
+    if (afterChange) _taskReadInvalidated = true;
+    return _taskRefreshPromise;
+  }
   _taskRefreshPromise = (async () => {
     // 読み込み中にローカル保存が完了したら古い応答を捨て、保存後の状態を取り直す。
     for (let attempt = 0; attempt < 3; attempt++) {
       const generation = _tasksGeneration;
       _taskReadInvalidated = false;
-      const snapshot = await _readTaskSnapshot(_taskEtag);
+      let snapshot;
+      try {
+        snapshot = await _readTaskSnapshot(_taskEtag);
+      } catch (error) {
+        if (_taskReadInvalidated || _tasksGeneration !== generation) continue;
+        throw error;
+      }
       if (_taskReadInvalidated || _tasksGeneration !== generation) continue;
       if (!snapshot.unchanged) {
         _tasks = _backfillRecurrenceGroupIds(snapshot.tasks.filter(validateTask));

@@ -3,6 +3,8 @@ import { openHarness } from './refactor-20261008-harness.mjs';
 
 const h = await openHarness();
 const { page } = h;
+const calendar = page.locator('[data-view="calendar"]');
+const event = calendar.locator('[data-task-id="task-plan"]').first();
 const dialog = page.locator('[data-settings-dialog]');
 const button = dialog.locator('[data-sync-outlook-btn]');
 const status = dialog.locator('[data-outlook-sync-status]');
@@ -32,7 +34,14 @@ let respond = route => route.fulfill({ json: legacyResult });
 await page.route('**/api/outlook/fetch', route => respond(route));
 
 try {
+  await page.route('**/api/tasks', async route => {
+    const response = await route.fetch();
+    changeImportedTask('Imported during startup');
+    await notify();
+    await route.fulfill({ response });
+  }, { times: 1 });
   await h.boot();
+  await event.filter({ hasText: 'Imported during startup' }).waitFor({ timeout: 5000 });
   await page.evaluate(async () => {
     window.testStore = await import('/src/store.js');
     await testStore.updateSettings({ outlookWriteEnabled: true });
@@ -41,10 +50,14 @@ try {
   await dialog.locator('[data-settings-tab="outlook"]').click();
   await page.waitForLoadState('networkidle');
 
+  const settingsWrites = () => h.apiLog.filter(call => call.route === '/api/settings' && call.method === 'PUT').length;
+  const initialWrites = settingsWrites();
   const beforeImport = reads('/api/outlook/jobs');
   changeImportedTask('Updated in Outlook');
   await Promise.all([nextJobRead(), clickImport()]);
   await waitForTask('Updated in Outlook');
+  await event.filter({ hasText: 'Updated in Outlook' }).waitFor({ timeout: 5000 });
+  assert.equal(settingsWrites(), initialWrites, 'an unchanged import should not save settings');
   assert.match(await status.innerText(), /1件を保留/);
   assert.match(await status.innerText(), /<b>test<\/b>/);
   assert.equal(await status.locator('b').count(), 0);
@@ -84,6 +97,26 @@ try {
   assert.equal(await status.innerText(), 'Outlook offline');
   assert.equal(h.state().tasks.length, 6);
 
+  const pending = new Promise(resolve => { respond = resolve; });
+  await button.click();
+  const held = await pending;
+  await dialog.locator('[data-settings-cancel]').click();
+  await dialog.waitFor({ state: 'hidden' });
+  await calendar.locator('[data-outlook-open]').click();
+  assert.ok(await button.isDisabled(), 'the same import is still running after reopening');
+  await page.keyboard.press('Escape');
+  changeImportedTask('Imported after close');
+  await held.fulfill({ json: legacyResult });
+  await event.filter({ hasText: 'Imported after close' }).waitFor({ timeout: 5000 });
+  assert.equal(await dialog.isVisible(), false);
+
+  changeImportedTask('Automatic Outlook update');
+  await notify();
+  await event.filter({ hasText: 'Automatic Outlook update' }).waitFor({ timeout: 5000 });
+
+  // Native changes must still reach the calendar if the HTTP response is lost.
+  await calendar.locator('[data-outlook-open]').click();
+  await page.waitForLoadState('networkidle');
   const accepted = new Promise(resolve => { respond = resolve; });
   await button.click();
   const request = await accepted;
@@ -97,7 +130,7 @@ try {
   await Promise.all([nextJobRead(), notify()]);
   await waitForTask('Committed after close');
   await page.waitForLoadState('networkidle');
-  assert.deepEqual(storeReads(), beforeLateCommit.map(count => count + 1), 'a late commit after the dialog abort is delivered by the native listener');
+  assert.deepEqual(storeReads(), beforeLateCommit.map(count => count + 1), 'a late commit after a lost response is delivered by the native listener');
 
   // WebView exposes event.listen even when permission to subscribe is unavailable.
   await page.route('**/src/tauri-shell-bridge.js', async route => {

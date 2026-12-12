@@ -399,6 +399,13 @@ function _hideTp() {
   _tpActiveInput = null;
 }
 
+function _highlightTpValue(input) {
+  _tpPopup.querySelector(".active")?.classList.remove("active");
+  const item = _tpPopup.querySelector(`[data-value="${CSS.escape(input.value.trim())}"]`);
+  item?.classList.add("active");
+  return item;
+}
+
 function _showTp(input) {
   if (!_tpPopup) _tpPopup = _buildTpPopup();
   _tpActiveInput = input;
@@ -416,13 +423,7 @@ function _showTp(input) {
   _tpPopup.style.display = "flex";
 
   // 現在値をハイライトして中央付近にスクロール
-  const cur = input.value.trim();
-  let hitEl = null;
-  _tpPopup.querySelectorAll(".timePickerItem").forEach((btn) => {
-    const hit = btn.dataset.value === cur;
-    btn.classList.toggle("active", hit);
-    if (hit) hitEl = btn;
-  });
+  const hitEl = _highlightTpValue(input);
   requestAnimationFrame(() => {
     if (hitEl) _tpPopup.scrollTop = Math.max(0, hitEl.offsetTop - (_tpPopup.clientHeight - hitEl.offsetHeight) / 2);
     else _tpPopup.scrollTop = 0;
@@ -437,13 +438,18 @@ document.addEventListener("mousedown", (e) => {
   }
 });
 
-// 開始/終了時刻を1分単位で微調整できるようにする
-// (キーボードの上下矢印、および入力欄右端に重ねた小さな上下ボタン)。
+// キー、ボタン、ホイールで同じ1分刻みと保存可能な時刻範囲を使う。
 function _stepTimeInput(input, deltaMinutes) {
   const cur = timeToMinutes(input.value.trim());
-  const next = minutesToTime(cur + deltaMinutes);
-  input.value = next;
-  input.dispatchEvent(new Event("change", { bubbles: true }));
+  if (!Number.isFinite(cur) || input.readOnly || input.matches(":disabled")) return false;
+  const latest = input.name === "startTime" ? 1439 : 1440;
+  const next = minutesToTime(Math.min(latest, Math.floor(cur) + deltaMinutes));
+  if (next !== input.value) {
+    input.value = next;
+    if (_tpActiveInput === input) _highlightTpValue(input);
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  return true;
 }
 
 function _wireTimeStepper(input) {
@@ -455,26 +461,24 @@ function _wireTimeStepper(input) {
   const btns = document.createElement("span");
   btns.className = "timeStepperBtns";
 
-  const upBtn = document.createElement("button");
-  upBtn.type = "button";
-  upBtn.className = "timeStepperBtn";
-  upBtn.textContent = "▲";
-  upBtn.tabIndex = -1;
-  upBtn.setAttribute("aria-label", translate('ui.29436834c8'));
-  upBtn.addEventListener("mousedown", (e) => e.preventDefault()); // input の blur を防ぐ
-  upBtn.addEventListener("click", () => _stepTimeInput(input, 1));
-
-  const downBtn = document.createElement("button");
-  downBtn.type = "button";
-  downBtn.className = "timeStepperBtn";
-  downBtn.textContent = "▼";
-  downBtn.tabIndex = -1;
-  downBtn.setAttribute("aria-label", translate('ui.0efbc33e84'));
-  downBtn.addEventListener("mousedown", (e) => e.preventDefault());
-  downBtn.addEventListener("click", () => _stepTimeInput(input, -1));
-
-  btns.append(upBtn, downBtn);
+  for (const [delta, label] of [[1, "ui.29436834c8"], [-1, "ui.0efbc33e84"]]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "timeStepperBtn";
+    button.tabIndex = -1;
+    button.setAttribute("aria-label", translate(label));
+    button.dataset.i18nAttrs = `aria-label=${label}`;
+    button.addEventListener("mousedown", event => event.preventDefault()); // 入力欄のフォーカスを保つ
+    button.addEventListener("click", () => _stepTimeInput(input, delta));
+    btns.appendChild(button);
+  }
   wrap.appendChild(btns);
+
+  wrap.addEventListener("wheel", event => {
+    if (!event.cancelable || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (!event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+    if (_stepTimeInput(input, -Math.sign(event.deltaY))) event.preventDefault();
+  }, { passive: false });
 
   input.addEventListener("keydown", (e) => {
     if (e.key === "ArrowUp") { e.preventDefault(); _stepTimeInput(input, 1); }
@@ -498,7 +502,7 @@ export function setupTimePicker(input) {
     }
   });
   input.addEventListener("blur",  () => setTimeout(() => {
-    if (_tpActiveInput === input) _hideTp();
+    if (_tpActiveInput === input && document.activeElement !== input) _hideTp();
   }, 160));
   _wireTimeStepper(input);
 }

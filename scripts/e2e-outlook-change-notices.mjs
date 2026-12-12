@@ -81,6 +81,9 @@ async function restoreTask({ id, title }) {
 function openOutlookSettings() {
   document.querySelector('[data-view="calendar"] [data-settings-btn]').click();
   document.querySelector('[data-settings-tab="outlook"]').click();
+  const registration = document.querySelector('.outlookWriteSettings');
+  if (registration.open) throw Error('Expected registration settings to start collapsed');
+  registration.querySelector('summary').click();
 }
 
 const app = await nativeApp({

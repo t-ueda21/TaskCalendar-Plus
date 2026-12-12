@@ -20,15 +20,13 @@ try {
         fixture.lastReadSignal = options.signal;
         const { data, nextError, holdNextRead } = fixture;
         fixture.nextError = fixture.holdNextRead = false;
-        const response = Response.json(data, { status: nextError ? 503 : 200 });
-        const decode = response.json.bind(response);
-        response.json = async () => {
-          const body = await decode();
-          fixture.decodedRead = read;
-          return body;
-        };
+        // Keep the snapshot fixed while a simulated request is held.
+        const snapshot = structuredClone(data);
         if (holdNextRead) await new Promise(resolve => { fixture.releaseRead = resolve; });
-        return response;
+        return { ok: !nextError, json: async () => {
+          fixture.decodedRead = read;
+          return snapshot;
+        } };
       }
       if (path.startsWith('/api/outlook/jobs/') && path.endsWith('/retry')) {
         fixture.retries.push({ path, method: options.method, localUpdate: new Headers(options.headers).get('X-TCPlus-Local-Update') });
@@ -123,12 +121,13 @@ try {
   assert.equal((await counts())[0], enabled[0] + 6, 'a bulk result can contain other task changes and checks once');
   await page.locator('[data-view="calendar"] [data-settings-btn]').click();
   await outlookTab.click();
+  await page.locator('.outlookWriteSettings summary').click();
   const retry = errors.getByRole('button', { name: '再試行' });
   await retry.focus();
   await retry.evaluate(node => { window.focusedRetry = node; });
   const activeBefore = await counts();
   await page.evaluate(() => { jobFixture.data.counts.done++; });
-  // The next timer starts after the real response body has been decoded.
+  // The next timer starts after the status body has been read.
   // Let each read finish before advancing the simulated clock another four seconds.
   const waitForDecodedRead = read => page.waitForFunction(
     read => jobFixture.decodedRead === read, read, { timeout: 3000 },

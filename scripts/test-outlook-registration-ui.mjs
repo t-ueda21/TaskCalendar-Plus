@@ -12,8 +12,21 @@ try {
   const calendar=page.locator('[data-view="calendar"]');
   const settings=page.locator('[data-settings-dialog]');
   const taskDialog=calendar.locator('[data-task-dialog]');
-  await calendar.locator('[data-settings-btn]').click();
-  await settings.locator('[data-settings-tab="outlook"]').click();
+  await page.setViewportSize({width:1280,height:720});
+  await calendar.locator('[data-outlook-open]').click();
+  const disclosure = settings.locator('.outlookWriteSettings summary');
+  const writeSwitch = settings.locator('[name="outlookWriteEnabled"]');
+  assert.equal(await writeSwitch.isVisible(),false,'registration starts collapsed');
+  assert.ok(await settings.locator('[data-sync-outlook-btn]').evaluate(button => {
+    const viewport = button.closest('.settingsDialogBody').getBoundingClientRect();
+    const box = button.getBoundingClientRect();
+    return box.top >= viewport.top && box.bottom <= viewport.bottom;
+  }),'manual import is visible without scrolling');
+  await disclosure.press('Enter');
+  assert.equal(await writeSwitch.isVisible(),true,'Enter expands registration without saving');
+  await disclosure.press('Space');
+  assert.equal(await writeSwitch.isVisible(),false);
+  await disclosure.click();
   assert.equal(await settings.locator('[name="outlookWriteEnabled"]').count(),1,'outbound master switch must be available');
   assert.equal(await settings.locator('[name="outlookWriteEnabled"]').isChecked(),false,'missing setting defaults to paused writes');
   assert.equal(await settings.locator('[data-outlook-jobs]').innerText(),'Outlookへの送信は停止中です。','the disabled gate shows the sending state');
@@ -23,6 +36,8 @@ try {
   for(const enabled of [true,false]) {
     await calendar.locator('[data-settings-btn]').click();
     await settings.locator('[data-settings-tab="outlook"]').click();
+    assert.equal(await writeSwitch.isVisible(),false,'registration collapses each time settings open');
+    await disclosure.click();
     await settings.locator('[name="outlookWriteEnabled"]').setChecked(enabled);
     await settings.locator('[name="outlookWriteDefault"]').setChecked(enabled);
     if(enabled) await shot('outlook-default-settings');
@@ -32,6 +47,7 @@ try {
     assert.equal(h.state().settings.outlookWriteEnabled,enabled);
     await calendar.locator('[data-settings-btn]').click();
     await settings.locator('[data-settings-tab="outlook"]').click();
+    await disclosure.click();
     assert.equal(await settings.locator('[name="outlookWriteDefault"]').isChecked(),enabled);
     assert.equal(await settings.locator('[name="outlookWriteEnabled"]').isChecked(),enabled);
     if(enabled) await settings.locator('[data-outlook-jobs]').getByText(/停止中3件/).waitFor();
