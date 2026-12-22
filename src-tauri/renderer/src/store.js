@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS, _normalizeSettings, _normalizeMonthTagOrders, _cloneCompanyHolidayEntries } from './settings-model.js';
+import { DEFAULT_SETTINGS, _normalizeSettings, _cloneCompanyHolidayEntries } from './settings-model.js';
 import { LOCAL_UPDATE_HEADERS, requestDataRefresh } from './native-changes.js';
 export { AI_PROVIDER_LABELS } from './settings-model.js';
 import { expandNativeDates } from "./native-recurrence-dates.js";
@@ -180,7 +180,8 @@ function publish(channel, payload, detail) {
     _taskEtag = null;
     _invalidateTaskIndex();
   }
-  if (["tasks", "tags", "settings"].includes(channel)) _clearSummaryCache();
+  if (channel === "tags") _tagsById = null;
+  if (channel === "tags" || channel === "settings") _clearSummaryCache();
   _subscribers.get(channel)?.forEach((fn) => {
     try { fn(payload, detail); } catch (e) { console.error("[store] subscriber error:", e); }
   });
@@ -764,7 +765,7 @@ async function updateTasksBatch(snapshots, patch) {
   const {prepareBulkTasks} = await import('./task-selection.js');
   const upserts = prepareBulkTasks(snapshots, patch);
   if (upserts.some(task=>!validateTask(task))) throw new Error(translate('errors.generic'));
-  if ('tagId' in patch && patch.tagId && !_tags.some(tag=>tag.id===patch.tagId)) throw new Error(translate('errors.conflict'));
+  if ('tagId' in patch && patch.tagId && !getTagById(patch.tagId)) throw new Error(translate('errors.conflict'));
   if (snapshots.some(task=>_tasks.find(row=>row.id===task.id)?.updatedAt!==task.updatedAt)) throw new Error(translate('errors.conflict'));
   const saved = await _batchTasks(upserts, [], snapshots);
   publish('task-bulk-changed', {ids:snapshots.map(task=>task.id)});
@@ -1151,8 +1152,22 @@ async function deleteTask(id, options = {}) {
 
 // ── タグ CRUD ────────────────────────────────────────
 let _tags = [];
+let _tagsById = null;
 
 function getAllTags() { return _tags.slice(); }
+
+// 月別の並びから外れたタグも、既存予定の名前・色の表示には必要。
+function getTagById(id) {
+  if (!id) return undefined;
+  if (!_tagsById) {
+    _tagsById = new Map();
+    for (const tag of _tags) {
+      // 重複IDが含まれる場合も従来の find と同じく先頭を使う。
+      if (!_tagsById.has(tag.id)) _tagsById.set(tag.id, tag);
+    }
+  }
+  return _tagsById.get(id);
+}
 
 async function createTag(data) {
   const tag = { id: genId(), name: String(data.name ?? "").trim(), color: String(data.color ?? "#888888") };
@@ -1230,7 +1245,6 @@ function getSettings() {
     quickLinks: normalized.quickLinks.map((row) => ({ ...row })),
     companyHolidayEntries: _cloneCompanyHolidayEntries(normalized.companyHolidayEntries),
     companyHolidays: normalized.companyHolidays.slice(),
-    monthTagOrders: _normalizeMonthTagOrders(normalized.monthTagOrders),
   };
 }
 
@@ -1244,16 +1258,8 @@ function hasMonthTagOrder(yearMonth) {
  * monthTagOrders に月キーがなければ空配列を返す。
  */
 function getTagsForMonth(yearMonth) {
-  const orders = _settings.monthTagOrders ?? {};
-  if (!Object.prototype.hasOwnProperty.call(orders, yearMonth)) return [];
-  const order = Array.isArray(orders[yearMonth]) ? orders[yearMonth] : [];
-  // order に含まれるタグのみ、順番通りに返す
-  const result = [];
-  order.forEach((id) => {
-    const tag = _tags.find((t) => t.id === id);
-    if (tag) result.push(tag);
-  });
-  return result;
+  if (!hasMonthTagOrder(yearMonth)) return [];
+  return _settings.monthTagOrders[yearMonth].map(getTagById).filter(Boolean);
 }
 
 /**
@@ -1435,6 +1441,7 @@ async function init() {
     _taskEtag = snapshot.etag;
     _invalidateTaskIndex();
     _tags = Array.isArray(tags) ? tags.filter(validateTag) : [];
+    _tagsById = null;
     _settings = _normalizeSettings(settings);
 
     try {
@@ -1512,6 +1519,7 @@ export {
   getTaskSeriesCount,
   // tags
   getAllTags,
+  getTagById,
   createTag,
   updateTag,
   deleteTag,

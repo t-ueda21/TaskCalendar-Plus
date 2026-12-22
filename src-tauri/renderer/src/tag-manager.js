@@ -31,9 +31,6 @@ export function _renderTagManager(dlg, Store, tagMgrMonth) {
     msg.className = "settingsTagEmpty";
     msg.textContent = emptyMsg;
     listEl.appendChild(msg);
-    if (typeof dlg.__refreshOutlookTagOptions === "function") {
-      dlg.__refreshOutlookTagOptions();
-    }
     return;
   }
 
@@ -195,10 +192,6 @@ export function _renderTagManager(dlg, Store, tagMgrMonth) {
       }
     });
   });
-
-  if (typeof dlg.__refreshOutlookTagOptions === "function") {
-    dlg.__refreshOutlookTagOptions();
-  }
 }
 
 // ── HSLカラーピッカー（ポップアップ式スウォッチ） ─────────────

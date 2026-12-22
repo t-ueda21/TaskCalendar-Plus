@@ -682,11 +682,6 @@ function _syncRecurrenceControls(dialog) {
   });
 }
 
-// タスク編集ダイアログのタグ選択肢。月ごとにタグを明示設定する前提のため、その月に
-// 設定がなければ空になる。ただし既存タスクの現在のタグが月設定から外れていても、編集時に
-// 見えなくなって保存時に消えてしまわないよう、currentTagIdは常に候補へ残す。
-// calendar.js/tasks.jsで共用する。getFallbackDateは
-// dateKeyが空のときの基準日を返すコールバック(calendar=_viewDate、tasks=_selectedDate)。
 export async function updateTaskByChoice(Store, taskId, patch, mode = "single") {
   const target = Store.getAllTasks().find(task => task.id === taskId);
   if (target?.recurrence?.native && patch.recurrence !== undefined && !patch.recurrence?.native && ["series","future"].includes(mode)) {
@@ -699,9 +694,15 @@ export async function updateTaskByChoice(Store, taskId, patch, mode = "single") 
   return Boolean(updated);
 }
 
+// 日付のない予定では、カレンダーまたは一覧の表示日を使う。
 export function getDialogTagsForDateKey(Store, dateKey, currentTagId, getFallbackDate) {
   const date = parseLocalDate(dateKey || formatDateKey(getFallbackDate()));
-  const tags = Store.getTagsForMonth(formatYearMonth(date));
+  return getDialogTagsForMonth(Store, formatYearMonth(date), currentTagId);
+}
+
+// 予定編集とOutlook取得で、月の候補から外れた選択済みタグを保存時に消さない。
+export function getDialogTagsForMonth(Store, yearMonth, currentTagId) {
+  const tags = Store.getTagsForMonth(yearMonth);
   const tagId = String(currentTagId ?? "");
   if (tagId && !tags.some((t) => t.id === tagId)) {
     const existing = Store.getAllTags().find((t) => t.id === tagId);

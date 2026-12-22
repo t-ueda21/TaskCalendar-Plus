@@ -30,7 +30,6 @@ import { LOCAL_AI_PROVIDERS, populateLocalAiSettings, readLocalAiSettings, valid
 import { applyUiColor, populateUiColor, readUiColor, wireUiColorPicker } from "./ui-color-picker.js";
 import { LANGUAGES, t as translate, applyTranslations, th as translateHtml } from './i18n.js';
 import { readPersonalization, populatePersonalization } from "./ai-personalization.js";
-import { populateOutlookCalendars, loadOutlookCalendars } from "./outlook-calendar-picker.js";
 import { wireOutlookSync } from "./outlook-settings.js";
 import { wireTransferUi } from "./transfer-ui.js";
 import { showAppAlert, showAppConfirm } from './app-dialogs.js';
@@ -168,7 +167,7 @@ function populateWeatherLocationSelect(settingsDialog, selectedKey, options) {
 /**
  * 設定ダイアログのページ切り替えを配線する。
  */
-function wireSettingsPages(settingsDialog) {
+function wireSettingsPages(settingsDialog, onOutlookOpen) {
   const tabButtons = Array.from(settingsDialog.querySelectorAll("[data-settings-tab]"));
   const tabPanels = Array.from(settingsDialog.querySelectorAll("[data-settings-tab-panel]"));
   if (!tabButtons.length || !tabPanels.length) {
@@ -198,10 +197,7 @@ function wireSettingsPages(settingsDialog) {
       panel.hidden = !active;
     });
     settingsDialog.querySelector('.settingsDialogBody').scrollTop = 0;
-    if (target === 'outlook') {
-      document.dispatchEvent(new Event('tcplus:refresh-outlook-jobs'));
-      void loadOutlookCalendars(settingsDialog);
-    }
+    if (target === 'outlook') onOutlookOpen();
   };
 
   tabButtons.forEach((btn) => {
@@ -379,12 +375,6 @@ function bindCompanyHolidayImport(settingsDialog) {
   });
 }
 
-/**
- * Outlook同期ボタンを配線する。ページ初期化時に一度だけ呼び出すこと。
- * store.jsとの循環import回避のため、Storeはimportではなく引数で受け取る。
- * @param {object} Store 呼び出し側でimportした Store モジュール
- * @param {{getTagMgrMonth: () => string}} opts
- */
 function _applyTheme(theme) {
   const isDark = theme === "dark";
   document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
@@ -470,14 +460,7 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
 
   const renderTagManager = () => _renderTagManager(settingsDialog, Store, _tagMgrMonth);
 
-  // logPrefix はconsole.warn用の目印に過ぎず、複数画面分を厳密に出し分ける実益が
-  // 無いため、コア配線(1回だけ実行)の時点の固定文字列でよい。
   _wireThemeToggle(settingsDialog);
-  const syncSettingToggles = () => {
-    settingsDialog.querySelector('[name="outlookAutoSyncIntervalMin"]').disabled =
-      !settingsDialog.querySelector('[name="outlookAutoSync"]').checked;
-  };
-  settingsDialog.querySelector('[name="outlookAutoSync"]').addEventListener('change', syncSettingToggles);
   bindCompanyHolidayImport(settingsDialog);
   wireTransferUi(settingsDialog, Store, { downloadJsonFile, describeSensitiveImportSettings });
   wireAiProviderSettings(settingsDialog);
@@ -486,7 +469,7 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
     getSelectedDate: () => getConfig().getTagMgrSeedDate?.() ?? new Date(),
   });
 
-  const pageControl = wireSettingsPages(settingsDialog);
+  const pageControl = wireSettingsPages(settingsDialog, outlookSync.activate);
 
   // 全画面で実際には同じ既定色(DEFAULT_TAG_COLOR)を渡してくるため、
   // ピッカー自体はコア配線時の1回だけ生成すればよい。
@@ -587,12 +570,7 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
       ...readCompanyHolidaySettings(settingsDialog),
       ...readAiProviderSettings(settingsDialog),
       weatherLocationKey: settingsDialog.querySelector("[name='weatherLocationKey']")?.value || current.weatherLocationKey || "tokyo",
-      outlookAutoSync: Boolean(settingsDialog.querySelector("[name='outlookAutoSync']")?.checked),
-      outlookWriteEnabled: Boolean(settingsDialog.querySelector('[name="outlookWriteEnabled"]')?.checked),
-      outlookWriteDefault: Boolean(settingsDialog.querySelector('[name="outlookWriteDefault"]')?.checked),
       ...outlookSync.readSettings(),
-      outlookWriteCalendarName: settingsDialog.querySelector('[name="outlookWriteCalendarName"]')?.value || 'Calendar',
-      outlookAutoSyncIntervalMin: Number(settingsDialog.querySelector("[name='outlookAutoSyncIntervalMin']")?.value) || 10,
       trayEnabled: Boolean(settingsDialog.querySelector("[name='trayEnabled']")?.checked),
       checkUpdatesOnStartup: Boolean(settingsDialog.querySelector("[name='checkUpdatesOnStartup']")?.checked),
       startMinimizedToTray: Boolean(settingsDialog.querySelector("[name='startMinimizedToTray']")?.checked),
@@ -639,17 +617,8 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
     if (granularityEl) granularityEl.value = String(s.granularity);
     const businessOnlyEl = settingsDialog.querySelector("[name='showBusinessDaysOnly']");
     if (businessOnlyEl) businessOnlyEl.checked = Boolean(s.showBusinessDaysOnly);
-    const autoSyncEl = settingsDialog.querySelector("[name='outlookAutoSync']");
-    if (autoSyncEl) autoSyncEl.checked = Boolean(s.outlookAutoSync);
-    settingsDialog.querySelector('[name="outlookWriteEnabled"]').checked = s.outlookWriteEnabled === true;
-    settingsDialog.querySelector('[name="outlookWriteDefault"]').checked = s.outlookWriteDefault === true;
-    settingsDialog.querySelector('[name="outlookWriteCalendarName"]').value = s.outlookWriteCalendarName || 'Calendar';
-    const intervalEl = settingsDialog.querySelector("[name='outlookAutoSyncIntervalMin']");
-    if (intervalEl) intervalEl.value = String(s.outlookAutoSyncIntervalMin || 10);
-    syncSettingToggles();
     _tagMgrMonth = formatYearMonth(getTagMgrSeedDate ? getTagMgrSeedDate() : new Date());
     outlookSync.populate(s);
-    populateOutlookCalendars(settingsDialog);
     const trayEnabledEl = settingsDialog.querySelector("[name='trayEnabled']");
     if (trayEnabledEl) trayEnabledEl.checked = Boolean(s.trayEnabled);
     const startMinimizedEl = settingsDialog.querySelector("[name='startMinimizedToTray']");
@@ -686,20 +655,16 @@ function _wireSettingsDialogCore(settingsDialog, Store) {
     renderTagManager();
   });
 
-  settingsDialog.querySelector("[data-tagmgr-prev]")?.addEventListener("click", () => {
-    const [y, m] = _tagMgrMonth.split("-").map(Number);
-    _tagMgrMonth = m === 1
-      ? `${y - 1}-${String(12).padStart(2, "0")}`
-      : `${y}-${String(m - 1).padStart(2, "0")}`;
+  function changeTagMonth(delta) {
+    const [year, month] = _tagMgrMonth.split("-").map(Number);
+    const date = new Date(0);
+    date.setFullYear(year, month - 1 + delta, 1);
+    _tagMgrMonth = formatYearMonth(date);
     renderTagManager();
-  });
-  settingsDialog.querySelector("[data-tagmgr-next]")?.addEventListener("click", () => {
-    const [y, m] = _tagMgrMonth.split("-").map(Number);
-    _tagMgrMonth = m === 12
-      ? `${y + 1}-01`
-      : `${y}-${String(m + 1).padStart(2, "0")}`;
-    renderTagManager();
-  });
+    outlookSync.refreshTagOptions();
+  }
+  settingsDialog.querySelector("[data-tagmgr-prev]")?.addEventListener("click", () => changeTagMonth(-1));
+  settingsDialog.querySelector("[data-tagmgr-next]")?.addEventListener("click", () => changeTagMonth(1));
 
   settingsDialog.querySelector("[data-settings-cancel]")?.addEventListener("click", () => settingsDialog.close());
 

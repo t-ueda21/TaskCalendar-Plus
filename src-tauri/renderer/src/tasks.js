@@ -570,22 +570,22 @@ function _render() {
   hideTaskTagMenu();
   const dateKey  = formatDateKey(_selectedDate);
   const yearMonth = formatYearMonth(_selectedDate);
-  const allDayTasks = Store.getTasksByDate(dateKey);
+  const dayTasks = Store.getTasksByDate(dateKey);
   const monthTags = Store.getTagsForMonth(yearMonth);
   const allTags = Store.getAllTags();
   const tags = monthTags.length ? monthTags : allTags;
-  const tagById = new Map(allTags.map((t) => [String(t.id ?? ""), t]));
+  // 並べ替えと日計では、同じIDが複数あれば従来どおり最後の値を使う。
+  const tagById = new Map(allTags.map(tag => [tag.id, tag]));
 
   function _tagName(task) {
-    const tagId = String(task?.tagId ?? "");
-    return String(tagById.get(tagId)?.name ?? "");
+    return tagById.get(String(task.tagId ?? ""))?.name ?? "";
   }
 
   // タグフィルタセレクトの選択肢を最新のタグで同期
   _syncTagFilter(tags);
-  _renderDaySummaryBubble(dateKey, allDayTasks);
+  _renderDaySummaryBubble(dateKey, dayTasks);
 
-  let tasks = allDayTasks;
+  let tasks = dayTasks;
   if (_tagFilter) tasks = tasks.filter((t) => t.tagId === _tagFilter);
 
   // ソート
@@ -627,7 +627,7 @@ function _render() {
 
   $tbody.innerHTML = "";
   tasks.forEach((task) => {
-    const tag     = tags.find((t) => t.id === task.tagId) || allTags.find((t) => t.id === task.tagId);
+    const tag = Store.getTagById(task.tagId);
     const minutes = Store.taskDurationMinutes(task, dateKey);
     const segment = eventDaySegment(task, dateKey) || task;
     const isRecurring = task?.recurrence?.type && task.recurrence.type !== "none";
@@ -673,7 +673,7 @@ function _render() {
     _setFocusedTaskRow(_focusedTaskId);
   }
 
-  _renderDayTotals(dateKey, tags);
+  _renderDayTotals(dateKey, tags, dayTasks, tagById);
   renderSideSummaries({ monthEl: $sideMonthSummary, dayEl: $sideDaySummary, Store, dateKey });
 }
 
@@ -684,15 +684,12 @@ function _syncTagFilter(tags) {
     tags.map((t) => `<option value="${escHtml(t.id)}"${t.id === current ? " selected" : ""}>${escHtml(t.name)}</option>`).join("");
 }
 
-function _renderDayTotals(dateKey, tags) {
+function _renderDayTotals(dateKey, tags, tasks, tagById) {
   const { total, byTag } = Store.calcDaySummary(dateKey);
   const titlesByTag = new Map();
-  const allTags = Store.getAllTags();
-  const tagById = new Map(allTags.map((t) => [String(t.id ?? ""), t]));
 
-  Store.getTasksByDate(dateKey)
+  tasks
     .filter((task) => Store.taskDurationMinutes(task, dateKey) > 0)
-    .slice()
     .sort((a, b) => {
       const aStart = a.startTime ? timeToMinutes(a.startTime) : Number.MAX_SAFE_INTEGER;
       const bStart = b.startTime ? timeToMinutes(b.startTime) : Number.MAX_SAFE_INTEGER;

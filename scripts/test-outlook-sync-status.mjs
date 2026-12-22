@@ -42,12 +42,17 @@ try {
   }, { times: 1 });
   await h.boot();
   await event.filter({ hasText: 'Imported during startup' }).waitFor({ timeout: 5000 });
-  await page.evaluate(async () => {
-    window.testStore = await import('/src/store.js');
-    await testStore.updateSettings({ outlookWriteEnabled: true });
-  });
+  // Both enabling sending and opening the tab trigger a status GET. A previous
+  // networkidle state may already be satisfied before either GET reaches the server.
+  await Promise.all([
+    nextJobRead(),
+    page.evaluate(async () => {
+      window.testStore = await import('/src/store.js');
+      await testStore.updateSettings({ outlookWriteEnabled: true });
+    }),
+  ]);
   await page.locator('[data-view="calendar"] [data-settings-btn]').click();
-  await dialog.locator('[data-settings-tab="outlook"]').click();
+  await Promise.all([nextJobRead(), dialog.locator('[data-settings-tab="outlook"]').click()]);
   await page.waitForLoadState('networkidle');
 
   const settingsWrites = () => h.apiLog.filter(call => call.route === '/api/settings' && call.method === 'PUT').length;

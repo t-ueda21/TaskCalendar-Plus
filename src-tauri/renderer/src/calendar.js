@@ -371,15 +371,11 @@ export function init(rootEl) {
   Store.subscribe("task-series-expanded", _forgetTaskHistory);
   Store.subscribe("tasks", () => {
     if (_root.hidden) return;
-    _renderDayTasks();
-    _renderWeekTasks();
+    _renderTasks();
     _renderSideSummary();
     _wireDragDropTargets();
   });
-  Store.subscribe("tags", () => {
-    _renderDayTasks();
-    _renderWeekTasks();
-  });
+  Store.subscribe("tags", _renderTasks);
 
   _wireDragDropTargets();
   _batchControl = wireTaskBatch(_root, Store, {
@@ -443,8 +439,7 @@ export function applySettings(nextSettings, languageChanged) {
   }
   _renderTimeGrids();
   _renderWeekColumns();
-  _renderDayTasks();
-  _renderWeekTasks();
+  _renderTasks();
   _renderSideSummary();
   void _renderCalendarWeather();
   _wireDragDropTargets();
@@ -473,15 +468,14 @@ function _wireToolbar() {
   $granularitySelect?.addEventListener("change", () => {
     _granularity = Number($granularitySelect.value);
     _renderTimeGrids();
-    _renderDayTasks();
-    _renderWeekTasks();
+    _renderTasks();
     updateNowLine(_granularity, _viewMode);
   });
 
   $businessOnlyChk?.addEventListener("change", () => {
     _businessOnly = $businessOnlyChk.checked;
     _renderWeekColumns();
-    _renderWeekTasks();
+    if (_viewMode === "week") _renderTasks();
     void _renderCalendarWeather();
   });
 
@@ -507,8 +501,7 @@ function _applyViewMode(mode) {
   if ($viewModeSelect) $viewModeSelect.value = mode;
   _renderTimeGrids();
   _renderWeekColumns();
-  _renderDayTasks();
-  _renderWeekTasks();
+  _renderTasks();
   void _renderCalendarWeather();
   _updateDateLabel();
   _updateShiftLabels();
@@ -527,8 +520,7 @@ function _setViewDate(date) {
     $daycol.setAttribute("data-date", formatDateKey(_viewDate));
   }
   _renderWeekColumns();
-  _renderDayTasks();
-  _renderWeekTasks();
+  _renderTasks();
   _renderSideSummary();
   void _renderCalendarWeather();
 
@@ -643,9 +635,6 @@ function _renderWeekColumns() {
       col.setAttribute("data-date", dateKey);
     }
   });
-
-  // 終日レーン更新
-  _renderAllDayLane();
 }
 
 async function _renderCalendarWeather() {
@@ -728,10 +717,8 @@ function _taskHoverText(task, tag) {
   ].filter(Boolean).join('\n');
 }
 
-function _makeTaskBlock(task, tags, dateKey = task.date) {
-  const segment = eventDaySegment(task, dateKey) || task;
-  const allTags = Store.getAllTags();
-  const tag = tags.find((t) => t.id === task.tagId) || allTags.find((t) => t.id === task.tagId);
+function _makeTaskBlock(task, segment, dateKey) {
+  const tag = Store.getTagById(task.tagId);
   const isRecurring = task?.recurrence?.type && task.recurrence.type !== "none";
   const durationMins = Math.max(0, timeToMinutes(segment.endTime) - timeToMinutes(segment.startTime));
   const isCompact = durationMins <= Math.max(_granularity, 30);
@@ -889,115 +876,60 @@ function _applyOverlapLayout(tasks, blocksById) {
   });
 }
 
-function _renderDayTasks() {
-  if (!$daycol || _root.hidden || _viewMode !== "day") return;
-  _clearTaskBlocks($daycol);
-  const dateKey = formatDateKey(_viewDate);
-  const tasks   = Store.getTasksByDate(dateKey);
-  const tags    = Store.getTagsForMonth(formatYearMonth(_viewDate));
+function _renderTasks() {
+  if (_root.hidden) return;
+  if (_viewMode === "day") {
+    if ($daycol) _renderDateTasks(formatDateKey(_viewDate), $daycol, _root.querySelector(".allDayItems"));
+    return;
+  }
+  if (_viewMode !== "week") return;
+  const monday = _weekMonday();
+  for (const { key, offset } of DAY_META) {
+    const column = _root.querySelector(`[data-weekcol][data-weekday="${key}"]:not([hidden])`);
+    const allDay = _root.querySelector(`.weekAllDayCell[data-weekday="${key}"]`);
+    _renderDateTasks(formatDateKey(addDays(monday, offset)), column, allDay);
+  }
+}
 
-  // 終日タスク
-  _renderAllDayLaneSingle(tasks);
-
-  const timedTasks = tasks.filter((t) => !t.isAllDay);
+// 日・週ともに、その日の予定を一度だけ読み、終日欄と時間軸に振り分ける。
+function _renderDateTasks(dateKey, column, allDay) {
+  if (column) _clearTaskBlocks(column);
+  if (allDay) _clearTaskBlocks(allDay);
+  const segments = [];
   const blocksById = new Map();
-  timedTasks.forEach((t) => {
-    const block = _makeTaskBlock(t, tags, dateKey);
-    blocksById.set(t.id, block);
-    $daycol.appendChild(block);
-  });
-  _applyOverlapLayout(timedTasks.map(t => eventDaySegment(t, dateKey)).filter(Boolean), blocksById);
+  for (const task of Store.getTasksByDate(dateKey)) {
+    if (task.isAllDay) {
+      allDay?.appendChild(_makeAllDayPill(task));
+      continue;
+    }
+    if (!column) continue;
+    const segment = eventDaySegment(task, dateKey);
+    const block = _makeTaskBlock(task, segment ?? task, dateKey);
+    column.appendChild(block);
+    blocksById.set(task.id, block);
+    if (segment) segments.push(segment);
+  }
+  if (column) _applyOverlapLayout(segments, blocksById);
 }
 
-function _renderWeekTasks() {
-  if (_root.hidden || _viewMode !== "week") return;
-  const mon  = _weekMonday();
-  const tags = Store.getTagsForMonth(formatYearMonth(_viewDate));
-
-  DAY_META.forEach(({ key, offset }) => {
-    const col = _root.querySelector(`[data-weekcol][data-weekday="${key}"]`);
-    if (!col || col.hidden) return;
-    _clearTaskBlocks(col);
-    const dateKey = formatDateKey(addDays(mon, offset));
-    const tasks   = Store.getTasksByDate(dateKey).filter((t) => !t.isAllDay);
-    const blocksById = new Map();
-    tasks.forEach((t) => {
-      const block = _makeTaskBlock(t, tags, dateKey);
-      blocksById.set(t.id, block);
-      col.appendChild(block);
-    });
-    _applyOverlapLayout(tasks.map(t => eventDaySegment(t, dateKey)).filter(Boolean), blocksById);
+function _makeAllDayPill(task) {
+  const tag = Store.getTagById(task.tagId);
+  const pill = document.createElement("span");
+  pill.className = "allDayPill";
+  _applyTagColorStyle(pill, tag?.color || DEFAULT_TASK_COLOR, { allDay: true });
+  pill.setAttribute("data-task-id", task.id);
+  if (task.recurrence?.type && task.recurrence.type !== "none") pill.setAttribute("data-recurring", "1");
+  pill.textContent = task.title + (tag?.name ? ` / ${tag.name}` : "");
+  pill.title = _taskHoverText(task, tag);
+  pill.style.cursor = "pointer";
+  pill.addEventListener("click", () => _setFocusedTaskElement(pill));
+  pill.addEventListener("dblclick", () => openEditDialog($dialog, task, _getDialogTagsForDateKey(task.date, task.tagId)));
+  pill.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    _openTaskTagMenu(task, e.clientX, e.clientY, pill);
   });
-
-  _renderAllDayLane();
-}
-
-// ── 終日レーン ────────────────────────────────────────
-function _renderAllDayLaneSingle(tasks) {
-  if (_root.hidden || _viewMode !== "day") return;
-  const container = _root.querySelector(".allDayItems");
-  if (!container) return;
-  container.querySelectorAll("[data-task-id]").forEach((el) => el.remove());
-  const tags = Store.getAllTags();
-  tasks.filter((t) => t.isAllDay).forEach((t) => {
-    const isRecurring = t?.recurrence?.type && t.recurrence.type !== "none";
-    const tag = tags.find((x) => x.id === t.tagId);
-    const pill = document.createElement("span");
-    pill.className = "allDayPill";
-    _applyTagColorStyle(pill, tag?.color || DEFAULT_TASK_COLOR, { allDay: true });
-    pill.setAttribute("data-task-id", t.id);
-    if (isRecurring) pill.setAttribute("data-recurring", "1");
-    pill.textContent = `${t.title}${tag?.name ? ` / ${tag.name}` : ""}`;
-    pill.title = _taskHoverText(t, tag);
-    pill.style.cursor = "pointer";
-    pill.addEventListener("click", () => {
-      _setFocusedTaskElement(pill);
-    });
-    pill.addEventListener("dblclick", () => openEditDialog($dialog, t, _getDialogTagsForDateKey(t.date, t.tagId)));
-    pill.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      _openTaskTagMenu(t, e.clientX, e.clientY, pill);
-    });
-    container.appendChild(pill);
-  });
-}
-
-function _renderAllDayLane() {
-  if (_root.hidden || _viewMode !== "week") return;
-  const mon = _weekMonday();
-  const yearMonth = formatYearMonth(_viewDate);
-  const tags = Store.getTagsForMonth(yearMonth);
-  const allTags = Store.getAllTags();
-  DAY_META.forEach(({ key, offset }) => {
-    const cell = _root.querySelector(`.weekAllDayCell[data-weekday="${key}"]`);
-    if (!cell) return;
-    cell.querySelectorAll("[data-task-id]").forEach((el) => el.remove());
-    const dateKey = formatDateKey(addDays(mon, offset));
-    const tasks = Store.getTasksByDate(dateKey).filter((t) => t.isAllDay);
-    tasks.forEach((t) => {
-      const isRecurring = t?.recurrence?.type && t.recurrence.type !== "none";
-      const tag = tags.find((x) => x.id === t.tagId) || allTags.find((x) => x.id === t.tagId);
-      const pill = document.createElement("span");
-      pill.className = "allDayPill";
-      _applyTagColorStyle(pill, tag?.color || DEFAULT_TASK_COLOR, { allDay: true });
-      pill.setAttribute("data-task-id", t.id);
-      if (isRecurring) pill.setAttribute("data-recurring", "1");
-      pill.textContent = `${t.title}${tag?.name ? ` / ${tag.name}` : ""}`;
-      pill.title = _taskHoverText(t, tag);
-      pill.style.cursor = "pointer";
-      pill.addEventListener("click", () => {
-        _setFocusedTaskElement(pill);
-      });
-      pill.addEventListener("dblclick", () => openEditDialog($dialog, t, _getDialogTagsForDateKey(t.date, t.tagId)));
-      pill.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        _openTaskTagMenu(t, e.clientX, e.clientY, pill);
-      });
-      cell.appendChild(pill);
-    });
-  });
+  return pill;
 }
 
 // ── サイドバー工数集計 ────────────────────────────────
