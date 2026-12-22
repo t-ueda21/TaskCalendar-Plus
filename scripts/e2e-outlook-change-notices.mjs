@@ -39,15 +39,17 @@ await waitFor(async () => {
 }, 'the previous debug session to release its port');
 
 function installProbe() {
-  const probe = window.outlookProbe = { held: {}, notices: [], jobReads: [] };
+  const probe = window.outlookProbe = { held: {}, notices: [], jobReads: [], calendarReads: 0 };
   const resume = new Promise(resolve => { probe.resume = resolve; });
   const fetch = window.fetch.bind(window);
   window.fetch = async (input, init) => {
     const url = new URL(input.url ?? input, location.href);
     if (url.origin !== location.origin) return fetch(input, init);
     const method = init?.method ?? input.method ?? 'GET';
-    // Opening the settings tab enumerates real Outlook calendars. Supply an empty list.
-    if (url.pathname === '/api/outlook/calendars') return Response.json({ calendars: [] });
+    if (url.pathname === '/api/outlook/calendars') {
+      probe.calendarReads++;
+      return Response.json({ calendars: [] });
+    }
     if (method === 'GET' && url.pathname === '/api/outlook/jobs') {
       probe.jobReads.push({ at: performance.now(), view: url.searchParams.get('view') });
     }
@@ -163,6 +165,7 @@ try {
     'restored OFF setting in the panel');
   const pausedRestoreReads = (await jobReadCount()) - readsWhileEnabled;
   assert.equal(pausedRestoreReads, 0, 'restoring OFF and refocusing do not read the jobs endpoint');
+  assert.equal(await run(() => outlookProbe.calendarReads), 0, 'opening settings must not enumerate Outlook calendars');
   assert.deepEqual(app.errors, [], 'no native renderer errors');
   console.log('Native WebView2 showed both restored tasks and the persisted job count', {
     pausedStartupReads, pausedRestoreReads, enableToFirstStatusMs: Math.round(jobReads[0].at - enableRequestedAt),
