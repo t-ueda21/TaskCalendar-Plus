@@ -39,13 +39,14 @@ pub(super) fn resolve(namespace: &w::IDispatch, value: &str) -> Result<Option<w:
 }
 
 // Bound traversal independently of COM so errors, duplicates and depth can be tested.
-fn collect<T>(roots: Vec<T>, mut inspect: impl FnMut(T) -> Result<(Option<CalendarChoice>, Vec<T>), String>) -> CalendarList {
+fn collect<T>(roots: Vec<T>, cancelled: impl Fn() -> bool, mut inspect: impl FnMut(T) -> Result<(Option<CalendarChoice>, Vec<T>), String>) -> CalendarList {
     let mut result=CalendarList::default();
     let mut queue: std::collections::VecDeque<_> = roots.into_iter().map(|node|(node,0)).collect();
     let mut visited=0;
     let mut limit_reported=false;
     let mut ids=std::collections::HashSet::new();
     while let Some((node,depth))=queue.pop_front() {
+        if cancelled() { break; }
         if visited >= 5000 || depth > 32 {
             result.warnings.push("予定表フォルダの探索上限に達しました。一部の候補を取得できていません".into());
             break;
@@ -68,11 +69,12 @@ fn collect<T>(roots: Vec<T>, mut inspect: impl FnMut(T) -> Result<(Option<Calend
     result
 }
 
-pub(super) fn children(parent: &w::IDispatch, warnings: &mut Vec<String>) -> Result<Vec<w::IDispatch>, String> {
+pub(super) fn children(parent: &w::IDispatch, warnings: &mut Vec<String>, cancelled: impl Fn() -> bool) -> Result<Vec<w::IDispatch>, String> {
     let folders=parent.invoke_get("Folders",&[]).map_err(|e|format!("フォルダ一覧を取得できません: {e}"))?
         .unwrap_dispatch_opt().ok_or("Outlookフォルダ一覧がありません")?;
     let mut children=Vec::new();
     for index in 1..=folder_count(&folders)? {
+        if cancelled() { break; }
         match invoke_optional_dispatch(&folders,"Item",&[AutomationValue::from(index)]) {
             Ok(Some(folder)) => children.push(folder),
             Ok(None) => warnings.push("Outlookフォルダが見つかりません".into()),
@@ -86,20 +88,21 @@ fn text_property(folder: &w::IDispatch, name: &str) -> Result<String,String> {
         .ok_or_else(||format!("Outlook {name} がありません"))
 }
 
-pub(super) fn discover() -> Result<CalendarList,String> {
+pub(super) fn discover(progress: &worker::Progress) -> Result<CalendarList,String> {
+    let cancelled = || progress.is_closed();
     let outlook=connect_outlook()?;
     let namespace=invoke_optional_dispatch(&outlook,"GetNamespace",&[AutomationValue::from("MAPI")])?
         .ok_or("Outlook namespace unavailable")?;
     // Namespace.Folders contains stores mounted in the current Classic Outlook profile.
     let mut child_errors=Vec::new();
-    let roots=children(&namespace,&mut child_errors)?;
-    let mut result=collect(roots,|folder| {
+    let roots=children(&namespace,&mut child_errors,cancelled)?;
+    let mut result=collect(roots,cancelled,|folder| {
         let kind=variant_to_i32(&folder.invoke_get("DefaultItemType",&[]).map_err(|e|e.to_string())?);
         let calendar=if kind==Some(1) {
             let selected=CalendarReference {entry_id:text_property(&folder,"EntryID")?,store_id:text_property(&folder,"StoreID")?,label:text_property(&folder,"FolderPath")?};
             Some(CalendarChoice {id:format!("{PREFIX}{}",serde_json::to_string(&selected).map_err(|e|e.to_string())?),label:selected.label})
         } else {None};
-        let subfolders=children(&folder,&mut child_errors).unwrap_or_else(|error| {child_errors.push(error);Vec::new()});
+        let subfolders=children(&folder,&mut child_errors,cancelled).unwrap_or_else(|error| {child_errors.push(error);Vec::new()});
         Ok((calendar,subfolders))
     });
     result.warnings.extend(child_errors);
@@ -121,7 +124,7 @@ mod tests {
     }
     #[test]
     fn enumeration_keeps_same_name_calendars_and_reports_inaccessible_branches() {
-        let list=collect(vec![0],|node|Ok(match node {
+        let list=collect(vec![0],||false,|node|Ok(match node {
             0 => (None,vec![1,2,3]),
             1 => (Some(CalendarChoice{id:"a".into(),label:"A / Calendar".into()}),vec![]),
             2 => (Some(CalendarChoice{id:"b".into(),label:"B / Calendar".into()}),vec![]),
@@ -133,15 +136,24 @@ mod tests {
     }
     #[test]
     fn traversal_limit_retains_already_queued_calendars() {
-        let result=collect((0..5).collect(),|node|Ok(if node<5 {
+        let result=collect((0..5).collect(),||false,|node|Ok(if node<5 {
             (None,(5+node*1000..5+(node+1)*1000).collect())
         }else {(Some(CalendarChoice{id:node.to_string(),label:node.to_string()}),vec![])}));
         assert_eq!(result.calendars.len(),4995);
         assert_eq!(result.warnings.len(),1);
     }
     #[test]
+    fn cancelled_discovery_stops_before_visiting_another_folder() {
+        let visited = std::cell::Cell::new(0);
+        collect(vec![1, 2, 3], || visited.get() == 1, |_| {
+            visited.set(visited.get() + 1);
+            Ok((None, vec![]))
+        });
+        assert_eq!(visited.get(), 1);
+    }
+    #[test]
     fn enumeration_bounds_cycles_instead_of_hanging() {
-        let list=collect(vec![0],|node|Ok((None,vec![node+1])));
+        let list=collect(vec![0],||false,|node|Ok((None,vec![node+1])));
         assert_eq!(list.warnings.len(),1);
     }
 }
@@ -159,7 +171,14 @@ mod live_tests {
 }
 
 pub(super) fn identify(folder:&w::IDispatch)->Result<String,String>{
-    let reference=CalendarReference {entry_id:automation::text(folder,"EntryID")?,store_id:automation::text(folder,"StoreID")?,label:automation::text(folder,"FolderPath")?};
+    identify_with_store(folder, &automation::text(folder, "StoreID")?)
+}
+pub(super) fn identify_with_store(folder: &w::IDispatch, store: &str) -> Result<String, String> {
+    let reference = CalendarReference {
+        entry_id: automation::text(folder, "EntryID")?,
+        store_id: store.to_owned(),
+        label: automation::text(folder, "FolderPath")?,
+    };
     Ok(format!("{PREFIX}{}",serde_json::to_string(&reference).map_err(|e|e.to_string())?))
 }
 pub fn same_calendar(a:&str,b:&str)->bool {

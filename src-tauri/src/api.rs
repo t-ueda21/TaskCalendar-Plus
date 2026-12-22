@@ -118,9 +118,15 @@ async fn request_guard(State(state): State<AppState>, request: Request, next: Ne
         }
     }
     let locale = {
-        let conn = lock_conn(&state);
-        let settings = repo::settings_get(&conn).ok().flatten().unwrap_or(Value::Null);
-        crate::locale::effective_locale(&settings,&state.os_locale).to_string()
+        // Outlook writes can hold the database while waiting on COM. Don't
+        // block before the import deadline just to read the display language.
+        let conn = if request.uri().path().starts_with("/api/outlook/") {
+            state.conn.try_lock().ok()
+        } else {
+            Some(lock_conn(&state))
+        };
+        let settings = conn.and_then(|db| repo::settings_get(&db).ok().flatten()).unwrap_or(Value::Null);
+        crate::locale::effective_locale(&settings, &state.os_locale).to_string()
     };
     // The Store applies its own successful write responses. The hint only suppresses
     // that echo; authorization and the native Outlook workers use their usual gates.
@@ -584,8 +590,7 @@ async fn runtime_info(State(state): State<AppState>) -> Response {
 // --- outlook -------------------------------------------------------------
 
 /// Outlookの予定を取得し、タスクへ自動同期する。
-/// Outlook COM呼び出しは`outlook::fetch_events`内の専用ワーカースレッドで行い、
-/// このasyncハンドラ自体はブロックしない。
+/// 手動取得と同じ待機上限・重複防止を適用する。
 pub async fn outlook_auto_sync(State(state): State<AppState>) -> Response {
     outlook_sync(state, json!({"mode":"now"}), true).await
 }
@@ -659,11 +664,16 @@ async fn outlook_legacy_source(State(state):State<AppState>,body:Bytes)->Respons
 }
 
 async fn outlook_sync(state: AppState, request: Value, automatic: bool) -> Response {
-    // Serialize the whole import, including revision capture and commit. The COM
-    // thread alone serializes only the read, so overlapping imports can otherwise
-    // invalidate each other's snapshot and defer newly discovered appointments.
-    static IMPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _import = IMPORT.lock().await;
+    use crate::outlook::worker::{MAILBOX, run_import};
+    match run_import(&MAILBOX, |progress| import_outlook(state, request, automatic, progress)).await {
+        Ok(response) => response,
+        Err(stage) => json_err(StatusCode::GATEWAY_TIMEOUT, crate::locale::text(stage, "ja")),
+    }
+}
+
+async fn import_outlook(
+    state: AppState, request: Value, automatic: bool, progress: crate::outlook::worker::Progress,
+) -> Response {
     let (settings, generation) = match crate::data_changes::capture_import_settings(&lock_conn(&state), automatic) {
         Ok(config) => config,
         Err(error) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
@@ -707,7 +717,7 @@ async fn outlook_sync(state: AppState, request: Value, automatic: bool) -> Respo
     let automatic_import = generation.map(|generation| crate::outlook::AutomaticImport {
         conn: state.conn.clone(), generation,
     });
-    let snapshot = match crate::outlook::fetch_reconcile(calendar_name, range, tracked, legacy, automatic_import).await {
+    let snapshot = match crate::outlook::read_snapshot(calendar_name, range, tracked, legacy, automatic_import, progress).await {
         Ok(snapshot) => snapshot,
         Err(message) => return json_err(StatusCode::SERVICE_UNAVAILABLE, message),
     };
@@ -1754,6 +1764,46 @@ echo {stdout_line}
             serde_json::from_slice(&bytes).unwrap_or(Value::Null)
         };
         (status, value)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_outlook_write_cannot_block_the_timeout_before_the_handler() {
+        let (state, _tmp) = test_state();
+        let router = build_router(state.clone());
+        // Outbound writes keep the database locked during the authorized COM write.
+        let _write = crate::outlook::worker::MAILBOX.lock().await;
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, done) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _db = lock_conn(&state);
+            locked.send(()).unwrap();
+            done.recv_timeout(std::time::Duration::from_secs(5))
+        });
+        ready.await.unwrap();
+        let (status, _) = send(&router, "POST", "/api/outlook/fetch", Some(json!({}))).await;
+        let _ = release.send(());
+        writer.join().unwrap().expect("locale lookup waited for the writer");
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_and_scheduled_imports_time_out_in_the_queue_without_changing_tasks() {
+        let (state, _tmp) = test_state();
+        set_settings(&state, json!({"outlookAutoSync":true, "uiLanguage":"en"}));
+        let router = build_router(state.clone());
+        let before = repo::tasks_revision(&lock_conn(&state)).unwrap();
+        let guard = crate::outlook::worker::MAILBOX.lock().await;
+        for route in ["/api/outlook/fetch", "/api/outlook/auto-sync"] {
+            let request = send(&router, "POST", route, Some(json!({"mode":"now"})));
+            let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(60), request)
+                .await.expect("return before the renderer aborts");
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+            assert!(body["error"].as_str().unwrap().contains("previous Outlook operation"));
+        }
+        drop(guard);
+        assert_eq!(repo::tasks_revision(&lock_conn(&state)).unwrap(), before);
+        let (status, _) = send(&router, "POST", "/api/outlook/fetch", Some(json!({"mode":"bad"}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a new import can start immediately");
     }
 
     #[tokio::test]

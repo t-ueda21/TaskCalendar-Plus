@@ -17,7 +17,7 @@ function render(panel,calendars,manualMode=false) {
 }
 function stateFor(dialog) {
   if(states.has(dialog))return states.get(dialog);
-  const state={panels:[],calendars:[],loaded:false,active:null};
+  const state={panels:[],calendars:[],active:null};
   for(const element of dialog.querySelectorAll('[data-outlook-calendar-picker]')) {
     const panel={select:element.querySelector('select'),input:element.querySelector('input'),refresh:element.querySelector('[data-calendar-refresh]'),status:element.querySelector('[data-calendar-status]')};
     panel.select.addEventListener('change',()=>{
@@ -27,7 +27,7 @@ function stateFor(dialog) {
       panel.input.hidden=!manual;
       if(manual)panel.input.focus();
     });
-    panel.refresh.addEventListener('click',()=>{void loadOutlookCalendars(dialog,true);});
+    panel.refresh.addEventListener('click',()=>{void loadOutlookCalendars(state);});
     state.panels.push(panel);
   }
   dialog.addEventListener('close',()=>invalidate(state));
@@ -41,11 +41,11 @@ export function populateOutlookCalendars(dialog) {
   const state=stateFor(dialog);invalidate(state);
   state.panels.forEach(panel=>render(panel,state.calendars));
 }
-export async function loadOutlookCalendars(dialog,force=false) {
-  const state=stateFor(dialog);
-  if(!state.panels.length||state.active||(state.loaded&&!force))return;
+// Listing calendars walks all stores. Only request it from the dedicated button.
+async function loadOutlookCalendars(state) {
+  if(state.active)return;
   const controller=new AbortController();state.active=controller;
-  state.panels.forEach(panel=>{panel.refresh.disabled=true;panel.status.textContent=translate('ui.80b28e7645');});
+  state.panels.forEach(panel=>{panel.refresh.disabled=true;panel.status.textContent=translate('outlook.loading');});
   const timer=setTimeout(()=>controller.abort(),32000);
   try {
     const response=await fetch('/api/outlook/calendars',{signal:controller.signal});
@@ -54,7 +54,6 @@ export async function loadOutlookCalendars(dialog,force=false) {
     if(!Array.isArray(data.calendars))throw new Error(translate('outlook.invalidCalendars'));
     if(state.active!==controller||controller.signal.aborted)return;
     state.calendars=data.calendars.filter(row=>typeof row.id==='string'&&row.id&&typeof row.label==='string'&&row.label);
-    state.loaded=true;
     for(const panel of state.panels) {
       render(panel,state.calendars,panel.select.value===MANUAL);
       panel.status.textContent=state.calendars.length?translate('outlook.calendarCount',{count:state.calendars.length}):translate('outlook.noCalendars');

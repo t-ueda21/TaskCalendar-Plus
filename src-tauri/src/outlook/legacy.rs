@@ -145,32 +145,30 @@ fn original_start(target: &Target) -> Result<chrono::NaiveDateTime, String> {
         .map_err(|_| "旧予定の元の日時を確認できません".into())
 }
 
+// A legacy event already verified in the main read needs neither another
+// month of appointments nor a separate search for its original identity.
+pub(super) fn unresolved<'a>(
+    snapshot: &OutlookSnapshot, targets: &'a [Target],
+) -> Vec<&'a Target> {
+    if targets.is_empty() { return Vec::new(); }
+    let present: std::collections::HashSet<_> = snapshot.events.iter()
+        .map(|event| event.outlook_occurrence_key.as_str()).collect();
+    targets.iter().filter(|target| {
+        !present.contains(target.key.as_str())
+            && target.calendar.as_deref().is_some_and(|c| same_calendar(c, &snapshot.calendar_ref))
+            && !snapshot.cancelled.iter().any(|event| {
+                event.outlook_occurrence_key == target.key
+                    && (!event.is_recurring || recurring_removed(target, event, false).is_ok())
+            })
+    }).collect()
+}
+
 pub(super) fn inspect_with(
     snapshot: &mut OutlookSnapshot,
     targets: &[Target],
     mut removed: impl FnMut(&Target) -> Result<bool, String>,
 ) {
-    for target in targets {
-        if !target
-            .calendar
-            .as_deref()
-            .is_some_and(|c| same_calendar(c, &snapshot.calendar_ref))
-        {
-            continue;
-        }
-        if snapshot
-            .events
-            .iter()
-            .any(|e| e.outlook_occurrence_key == target.key)
-        {
-            continue;
-        }
-        if snapshot.cancelled.iter().any(|e| {
-            e.outlook_occurrence_key == target.key
-                && (!e.is_recurring || recurring_removed(target, e, false).is_ok())
-        }) {
-            continue;
-        }
+    for target in unresolved(snapshot, targets) {
         match removed(target) {
             Ok(true) => snapshot.legacy_removed.push(target.clone()),
             Ok(false) => {}
@@ -182,28 +180,24 @@ pub(super) fn inspect_with(
     }
 }
 
-pub(super) fn inspect(snapshot: &mut OutlookSnapshot, targets: &[Target]) {
-    // Construct the connection lazily; an unknown or different source is not queried.
-    let mut namespace = None;
-    let mut cache = identity_lookup::LookupCache::default();
+pub(super) fn inspect(
+    snapshot: &mut OutlookSnapshot, targets: &[Target],
+    import: &mut Import<'_>,
+) {
+    let folder = import.folder;
+    let mut cache = identity_lookup::LookupCache::for_import(&import.progress);
     inspect_with(snapshot, targets, |target| {
         let uid = stable_series_id(&target.series_id)
             .ok_or("旧予定の安定した識別情報がありません。Outlookで確認してください")?;
-        let ns = namespace.get_or_insert_with(|| {
-            connect_outlook().and_then(|app| {
-                automation::object_method(&app, "GetNamespace", &[AutomationValue::from("MAPI")])
-            })
-        });
-        let ns = ns.as_ref().map_err(Clone::clone)?;
+        if import.progress.is_closed() { return Err("Import cancelled".into()); }
         let source = target
             .calendar
             .as_deref()
             .ok_or("旧予定の連携元が未確認です")?;
-        let folder = cache.folder(ns, source)?;
-        if !same_calendar(&calendars::identify(&folder)?, source) {
+        if !same_calendar(&calendars::identify(folder)?, source) {
             return Err("旧予定の連携元を一意に確認できません".into());
         }
-        let Some(master) = cache.legacy_imported(&folder, &uid)? else {
+        let Some(master) = cache.legacy_imported(folder, &uid)? else {
             return Ok(true);
         };
         if !meeting_active(&master)? {
@@ -227,7 +221,7 @@ pub(super) fn inspect(snapshot: &mut OutlookSnapshot, targets: &[Target]) {
             )?],
         )?
         .ok_or("旧版の繰り返し予定の個別回を確認できません。Outlookで確認してください")?;
-        let (event, active) = read_item(&item, None, Some(&folder))?;
+        let (event, active) = read_cached(&item, None, Some(folder), &mut import.series)?;
         recurring_removed(target, &event, active)
     });
 }

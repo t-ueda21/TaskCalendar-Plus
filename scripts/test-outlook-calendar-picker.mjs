@@ -12,6 +12,11 @@ try {
  const source=settings.locator('[data-outlook-calendar-picker="source"]');
  const target=settings.locator('[data-outlook-calendar-picker="target"]');
  await source.locator('select').waitFor({timeout:1500});
+ await p.route('**/api/outlook/fetch', route => route.fulfill({json:{success:true,added:0,updated:0,deleted:0,skipped:0}}));
+ await settings.locator('[data-sync-outlook-btn]').click();
+ await settings.locator('[data-outlook-sync-status].success').waitFor();
+ assert.equal(requestCount,0,'importing from the saved calendar must not first traverse every mailbox folder');
+ await source.locator('[data-calendar-refresh]').click();
  await p.waitForFunction(()=>document.querySelector('[data-outlook-calendar-picker="source"] select')?.options.length>=4);
  assert.equal(requestCount,1);
  await settings.locator('.outlookWriteSettings summary').click();

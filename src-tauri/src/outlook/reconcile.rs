@@ -497,10 +497,72 @@ pub(super) fn optional_string(item: &w::IDispatch, name: &str) -> Result<String,
         .map(|s| s.to_string())
         .map_err(|e| format!("Outlook {name}: {e}"))
 }
+/// Shared only for the lifetime of one import. Per-occurrence fields are
+/// applied to a copy. Never hold a COM reference or reuse a pre-write template.
+#[derive(Default)]
+pub(super) struct SeriesCache(std::collections::HashMap<(String, String, String), Value>);
+
+impl SeriesCache {
+    fn get(
+        &mut self, calendar: &str, entry: &str, series: &str,
+        load: impl FnOnce() -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        use std::collections::hash_map::Entry;
+        let key = (calendar.to_owned(), entry.to_owned(), series.to_owned());
+        let value = match self.0.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(load()?),
+        };
+        Ok(value.clone())
+    }
+}
+
+fn read_series(
+    item: &w::IDispatch, folder: &w::IDispatch, store_id: &str, entry_id: &str, series: &str,
+) -> Result<Value, String> {
+    let mut rule = recurrence::read(item)?;
+    let app = automation::object_get(item, "Application")?;
+    let ns = automation::object_method(&app, "GetNamespace", &[AutomationValue::from("MAPI")])?;
+    let master = automation::object_method(&ns, "GetItemFromID", &[
+        AutomationValue::from(entry_id), AutomationValue::from(store_id),
+    ])?;
+    let master = if automation::integer(&master, "RecurrenceState")? == 1 {
+        master
+    } else {
+        let pattern = automation::object_method(&master, "GetRecurrencePattern", &[])?;
+        automation::object_get(&pattern, "Parent")?
+    };
+    let start = date_property(&master, "Start")?;
+    let end = date_property(&master, "End")?;
+    let all_day = bool::try_from(&automation::get(&master, "AllDayEvent")?).map_err(|e| e.to_string())?;
+    let end_date = if all_day || end.time() == chrono::NaiveTime::MIN {
+        end.date().pred_opt().ok_or("Invalid master end")?
+    } else { end.date() };
+    rule["template"] = json!({
+        "title": optional_string(&master, "Subject")?, "date": date_key(start.date()),
+        "endDate": date_key(end_date), "isAllDay": all_day, "startTime": (!all_day).then(|| time_key(start)),
+        "endTime": (!all_day).then(|| if end.time() == chrono::NaiveTime::MIN && end.date() > start.date() {
+            "24:00".into()
+        } else { time_key(end) }),
+        "memo": optional_string(&master, "Body")?, "outlookDetails": fields::read(&master)?,
+    });
+    rule["groupId"] = json!(format!("native:{}:{}", automation::text(folder, "EntryID")?, series));
+    Ok(rule)
+}
+
 pub(super) fn read_item(
     item: &w::IDispatch,
     original_start: Option<&str>,
     folder_hint: Option<&w::IDispatch>,
+) -> Result<(OutlookEvent, bool), String> {
+    read_cached(item, original_start, folder_hint, &mut SeriesCache::default())
+}
+
+const UNKNOWN_ORIGINAL: &str = "繰り返し例外の元の日時を確認できません。Outlookで編集してください";
+
+pub(super) fn read_cached(
+    item: &w::IDispatch, original_start: Option<&str>, folder_hint: Option<&w::IDispatch>,
+    cache: &mut SeriesCache,
 ) -> Result<(OutlookEvent, bool), String> {
     let start = date_property(item, "Start")?;
     let end = date_property(item, "End")?;
@@ -542,35 +604,34 @@ pub(super) fn read_item(
     let read_only = if recurring && recurrence_state == 3 && !exception_verified {
         Some("繰り返し例外の状態を一意に確認できません。Outlookで編集してください".into())
     } else if recurring && occurrence_start.is_none() {
-        Some("繰り返し例外の元の日時を確認できません。Outlookで編集してください".into())
+        Some(UNKNOWN_ORIGINAL.into())
     } else {
         None
     };
     let parent = automation::object_get(item, "Parent")?;
     // Expanded recurrence occurrences may have a non-Folder Parent. The caller
     // already proved their calendar through its collection or GetOccurrence.
-    let folder = if automation::text(&parent, "StoreID").is_ok() {
-        parent
-    } else if recurring {
-        folder_hint
-            .cloned()
-            .ok_or("繰り返し予定の所属カレンダーを確認できません")?
-    } else {
-        return Err("予定の所属カレンダーを確認できません".into());
+    let (folder, store_id) = match automation::text(&parent, "StoreID") {
+        Ok(store) => (&parent, store),
+        Err(_) if recurring => {
+            let folder = folder_hint.ok_or("繰り返し予定の所属カレンダーを確認できません")?;
+            (folder, automation::text(folder, "StoreID")?)
+        }
+        Err(_) => return Err("予定の所属カレンダーを確認できません".into()),
     };
-    let mut rec=if recurring{recurrence::read(item)?}else{json!({"type":"none"})};
+    let calendar = calendars::identify_with_store(folder, &store_id).map_err(|e| {
+        format!("Appointment parent (recurring={recurring}, state={recurrence_state}): {e}")
+    })?;
+    let mut rec = if recurring {
+        cache.get(&calendar, &entry_id, &series, || {
+            read_series(item, folder, &store_id, &entry_id, &series)
+        })?
+    } else { json!({"type":"none"}) };
     if recurring {
-        let ns=automation::object_method(&automation::object_get(item,"Application")?,"GetNamespace",&[AutomationValue::from("MAPI")])?;
-        let store=automation::text(&folder,"StoreID")?;
-        let master=automation::object_method(&ns,"GetItemFromID",&[AutomationValue::from(entry_id.as_str()),AutomationValue::from(store.as_str())])?;
-        let master=if automation::integer(&master,"RecurrenceState")?==1{master}else{automation::object_get(&automation::object_method(&master,"GetRecurrencePattern",&[])?,"Parent")?};
-        let ms=date_property(&master,"Start")?;let me=date_property(&master,"End")?;
-        let ma=bool::try_from(&automation::get(&master,"AllDayEvent")?).map_err(|e|e.to_string())?;
-        let md=date_key(if ma||me.time()==chrono::NaiveTime::MIN{me.date().pred_opt().ok_or("Invalid master end")?}else{me.date()});
-        rec["template"]=json!({"title":optional_string(&master,"Subject")?,"date":date_key(ms.date()),"endDate":md,"isAllDay":ma,"startTime":(!ma).then(||time_key(ms)),"endTime":(!ma).then(||if me.time()==chrono::NaiveTime::MIN&&me.date()>ms.date(){"24:00".into()}else{time_key(me)}),"memo":optional_string(&master,"Body")?,"outlookDetails":fields::read(&master)?});
-        rec["groupId"]=json!(format!("native:{}:{}",automation::text(&folder,"EntryID")?,series));
-        if let Some(original)=&occurrence_start{rec["occurrenceDate"]=json!(original.get(..10).ok_or("Invalid original start")?);}
-        if recurrence_state==3{rec["exception"]=json!(true);}
+        if let Some(original) = &occurrence_start {
+            rec["occurrenceDate"] = json!(original.get(..10).ok_or("Invalid original start")?);
+        }
+        if recurrence_state == 3 { rec["exception"] = json!(true); }
     }
     let version = json!([
         title,
@@ -586,11 +647,9 @@ pub(super) fn read_item(
     .to_string();
     let remote = RemoteIdentity {
         imported: key.is_none(),
-        calendar: calendars::identify(&folder).map_err(|e| {
-            format!("Appointment parent (recurring={recurring}, state={recurrence_state}): {e}")
-        })?,
+        calendar,
         entry_id,
-        store_id: automation::text(&folder, "StoreID")?,
+        store_id,
         series_id: series.clone(),
         occurrence_start:occurrence_start.clone(),
         recurring,
@@ -716,65 +775,84 @@ fn find_item_cached(namespace:&w::IDispatch,track:&Tracked,cache:&mut identity_l
     Ok(Some(item))
 }
 fn matches_event(track: &Tracked, event: &OutlookEvent) -> bool {
-    if event.outlook_occurrence_key == format!("tcplus:{}", track.external_key) {
+    if event.outlook_occurrence_key.strip_prefix("tcplus:") == Some(track.external_key.as_str()) {
         return event.remote.as_ref().is_some_and(|meta| {
-            same_calendar(&track.calendar, &meta.calendar)
-                || track.entry_id.as_deref() == Some(meta.entry_id.as_str())
+            track.entry_id.as_deref() == Some(meta.entry_id.as_str())
+                || same_calendar(&track.calendar, &meta.calendar)
         });
     }
     let (Some(old), Some(new)) = (&track.remote, &event.remote) else {
         return false;
     };
-    if old.recurring&&new.recurring&&old.series_id==new.series_id&&old.occurrence_start.is_some()&&old.occurrence_start==new.occurrence_start&&same_calendar(&old.calendar,&new.calendar){return true;}
-    if !old.imported || !same_calendar(&old.calendar, &new.calendar) {
-        return false;
-    }
-    if !track.subscribed
-        && old.series_id == new.series_id
-        && (!old.recurring && !new.recurring
-            || old.occurrence_start.is_some() && old.occurrence_start == new.occurrence_start)
-    {
-        return true;
-    }
-    track.source_key.as_deref() == Some(event.outlook_occurrence_key.as_str())
-        || (old.entry_id == new.entry_id
-            && old.store_id == new.store_id
-            && (!old.recurring
-                || old.occurrence_start.is_some() && old.occurrence_start == new.occurrence_start))
+    // A calendar reference can contain long JSON-encoded folder and store IDs.
+    // Only parse it after an appointment identity could actually match.
+    let same_start = old.occurrence_start.is_some() && old.occurrence_start == new.occurrence_start;
+    let same_series = old.series_id == new.series_id;
+    let occurrence = old.recurring && new.recurring && same_start && same_series;
+    let imported = old.imported
+        && (track.source_key.as_deref() == Some(event.outlook_occurrence_key.as_str())
+            || (old.entry_id == new.entry_id && old.store_id == new.store_id
+                && (!old.recurring || same_start))
+            || (!track.subscribed && same_series && (!old.recurring && !new.recurring || same_start)));
+    (occurrence || imported) && same_calendar(&old.calendar, &new.calendar)
 }
+
 pub(super) fn observe(
+    import: &mut Import<'_>,
     tracks: Vec<Tracked>,
     events: &[OutlookEvent],
     cancelled: &[OutlookEvent],
-) -> Vec<Observation> {
-    if tracks.is_empty() {
-        return Vec::new();
+) -> Result<Vec<Observation>, String> {
+    let mut lookup = identity_lookup::LookupCache::for_import(&import.progress);
+    let mut observations = Vec::new();
+    for track in tracks.into_iter().filter(|track| track.incoming_enabled) {
+        if import.progress.is_closed() { return Err("Import cancelled".into()); }
+        let state = observe_one(import, &mut lookup, &track, events, cancelled)
+            .unwrap_or_else(RemoteState::Unknown);
+        observations.push(Observation { track, state });
     }
-    let namespace = connect_outlook().and_then(|outlook| {
-        automation::object_method(&outlook, "GetNamespace", &[AutomationValue::from("MAPI")])
-    });
-    let mut identity_cache=identity_lookup::LookupCache::default();
-    tracks.into_iter().filter(|track|track.incoming_enabled).map(|track|{
-        let state=(||->Result<RemoteState,String>{
-            let candidates:Vec<_>=events.iter().filter(|event|matches_event(&track,event)).collect();
-            if candidates.len()>1{return Err("同じ予定の候補が複数あるため反映を保留しました".into());}
-            if let Some(event)=candidates.first(){
-                let mut meta=event.remote.clone().expect("fetched metadata");
-                if let Some(old)=&track.remote {meta.imported=old.imported;if meta.occurrence_start.is_none(){meta.occurrence_start=old.occurrence_start.clone();if meta.occurrence_start.is_some()&&meta.read_only.as_deref().is_some_and(|reason|reason=="繰り返し例外の元の日時を確認できません。Outlookで編集してください"){meta.read_only=None;}}}
-                return Ok(RemoteState::Present(Box::new((*event).clone()),meta));
+    Ok(observations)
+}
+
+fn observe_one(
+    import: &mut Import<'_>,
+    lookup: &mut identity_lookup::LookupCache,
+    track: &Tracked,
+    events: &[OutlookEvent],
+    cancelled: &[OutlookEvent],
+) -> Result<RemoteState, String> {
+    let mut candidates = events.iter().filter(|event| matches_event(track, event));
+    if let Some(event) = candidates.next() {
+        if candidates.next().is_some() {
+            return Err("同じ予定の候補が複数あるため反映を保留しました".into());
+        }
+        let mut meta = event.remote.clone().expect("fetched metadata");
+        if let Some(old) = &track.remote {
+            meta.imported = old.imported;
+            if meta.occurrence_start.is_none() {
+                meta.occurrence_start.clone_from(&old.occurrence_start);
+                if meta.occurrence_start.is_some() && meta.read_only.as_deref() == Some(UNKNOWN_ORIGINAL) {
+                    meta.read_only = None;
+                }
             }
-            if cancelled.iter().any(|event|matches_event(&track,event)){return Ok(RemoteState::Removed);}
-            let namespace=namespace.as_ref().map_err(Clone::clone)?;
-            let Some(item)=find_item_cached(namespace,&track,&mut identity_cache)? else{return Ok(RemoteState::Removed)};
-            let calendar=identity_cache.folder(namespace,&track.calendar)?;
-            let (event,active)=read_item(&item,track.remote.as_ref().and_then(|meta|meta.occurrence_start.as_deref()),Some(&calendar))?;
-            if !active{return Ok(RemoteState::Removed);}
-            let mut identity=event.remote.clone().expect("read_item identity");
-            if let Some(old)=&track.remote {identity.imported=old.imported;}
-            Ok(RemoteState::Present(Box::new(event),identity))
-        })().unwrap_or_else(RemoteState::Unknown);
-        Observation{track,state}
-    }).collect()
+        }
+        return Ok(RemoteState::Present(Box::new(event.clone()), meta));
+    }
+    if cancelled.iter().any(|event| matches_event(track, event)) {
+        return Ok(RemoteState::Removed);
+    }
+    // An event outside the requested range can have moved. Verify its identity
+    // separately before treating it as removed.
+    let Some(item) = find_item_cached(import.namespace, track, lookup)? else {
+        return Ok(RemoteState::Removed);
+    };
+    let folder = lookup.folder(import.namespace, &track.calendar)?;
+    let original = track.remote.as_ref().and_then(|meta| meta.occurrence_start.as_deref());
+    let (event, active) = read_cached(&item, original, Some(&folder), &mut import.series)?;
+    if !active { return Ok(RemoteState::Removed); }
+    let mut identity = event.remote.clone().expect("read_item identity");
+    if let Some(old) = &track.remote { identity.imported = old.imported; }
+    Ok(RemoteState::Present(Box::new(event), identity))
 }
 
 pub fn same_calendar(a: &str, b: &str) -> bool {
@@ -942,6 +1020,47 @@ mod matrix_tests {
     }
     fn sync(c: &Connection, s: &OutlookSnapshot) -> Value {
         synchronize(c, s, "", crate::repositories::tasks_revision(c).unwrap()).unwrap()
+    }
+    #[test]
+    fn loaded_events_need_no_lookup_and_cancelled_reads_return_no_snapshot() {
+        let c = db();
+        let e = event("known", "Calendar");
+        sync(&c, &snapshot(vec![e.clone()], "Calendar"));
+        let tracks = capture(&c).unwrap();
+        let dispatch = enumeration_tests::unused_dispatch();
+        let (progress, reader) = tokio::sync::watch::channel("");
+        let mut import = Import {
+            namespace: &dispatch, folder: &dispatch, progress, series: Default::default(),
+        };
+        let active = observe(&mut import, tracks.clone(), std::slice::from_ref(&e), &[]).unwrap();
+        assert!(matches!(active[0].state, RemoteState::Present(..)));
+        let cancelled = observe(&mut import, tracks.clone(), &[], std::slice::from_ref(&e)).unwrap();
+        assert!(matches!(cancelled[0].state, RemoteState::Removed));
+        let duplicate = observe(&mut import, tracks.clone(), &[e.clone(), e], &[]).unwrap();
+        assert!(matches!(duplicate[0].state, RemoteState::Unknown(_)));
+        drop(reader);
+        assert!(observe(&mut import, tracks, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn series_details_are_read_once_but_occurrence_changes_stay_local() {
+        let mut cache = SeriesCache::default();
+        let mut calls = 0;
+        let mut load = || {
+            calls += 1;
+            Ok(json!({"template": {"title": "weekly"}, "type": "native"}))
+        };
+        let mut first = cache.get("work", "master", "uid", &mut load).unwrap();
+        first["exception"] = json!(true);
+        first["occurrenceDate"] = json!("2026-12-02");
+        let next = cache.get("work", "master", "uid", &mut load).unwrap();
+        assert!(next.get("exception").is_none());
+        assert!(next.get("occurrenceDate").is_none());
+        assert_eq!(next["template"]["title"], "weekly");
+        cache.get("personal", "master", "uid", &mut load).unwrap();
+        cache.get("work", "copy", "uid", &mut load).unwrap();
+        cache.get("work", "master", "other", &mut load).unwrap();
+        assert_eq!(calls, 4);
     }
     #[test]
     fn outlook_import_binds_original_and_local_edits_and_delete_queue_that_identity() {
@@ -1175,10 +1294,11 @@ pub fn legacy_targets(conn: &Connection) -> rusqlite::Result<Vec<legacy::Target>
 }
 pub(super) fn adopt_legacy(
     snapshot: &mut OutlookSnapshot,
-    calendar: &str,
+    import: &mut Import<'_>,
     legacy: Vec<legacy::Target>,
 ) {
-    let scoped:Vec<_>=legacy.iter().filter(|t|t.calendar.as_deref().is_some_and(|source|same_calendar(source,&snapshot.calendar_ref))).collect();
+    let scoped = legacy::unresolved(snapshot, &legacy);
+    if scoped.is_empty() { return; }
     let keys: std::collections::HashSet<_> = scoped.iter().map(|target| target.key.as_str()).collect();
     let months: std::collections::BTreeSet<_> = scoped
         .iter()
@@ -1190,6 +1310,7 @@ pub(super) fn adopt_legacy(
         );
     }
     for month in months.into_iter().rev().take(32) {
+        if import.progress.is_closed() { return; }
         let Some(start) =
             chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").ok()
         else {
@@ -1204,7 +1325,7 @@ pub(super) fn adopt_legacy(
         let Ok(range) = OutlookSyncRange::dates(&date_key(start), &date_key(end)) else {
             continue;
         };
-        match get_outlook_events(calendar, range) {
+        match get_outlook_events(import, range) {
             Ok(extra) => {
                 if !same_calendar(&extra.calendar_ref,&snapshot.calendar_ref){
                     snapshot.warnings.push("旧予定の確認中に予定表が変わったため、反映を保留しました".into());continue;
@@ -1241,7 +1362,7 @@ pub(super) fn adopt_legacy(
                 .push(format!("旧データ {month} の確認を保留しました: {error}")),
         }
     }
-    legacy::inspect(snapshot,&legacy);
+    legacy::inspect(snapshot, &legacy, import);
 }
 
 pub(super) fn restore_original(

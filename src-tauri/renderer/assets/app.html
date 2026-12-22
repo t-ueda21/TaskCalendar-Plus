@@ -513,7 +513,7 @@
           <div class="settingsPageHeading"><h2>Outlook</h2><p data-i18n="settings.description.outlook">予定の取得、登録、自動同期を設定します。</p></div>
           <section class="settingsSection">
             <div class="outlookCalendarPicker" data-outlook-calendar-picker="source">
-              <div class="settingsInlineRow settingsModelRow"><label for="cfg-outlook-source-select" data-i18n="outlook.sourceCalendar">取得元の予定表</label><select id="cfg-outlook-source-select" aria-describedby="cfg-outlook-source-status"></select><button class="btn" type="button" data-calendar-refresh><span data-i18n="outlook.refreshList">一覧を再取得</span></button></div>
+              <div class="settingsInlineRow settingsModelRow"><label for="cfg-outlook-source-select" data-i18n="outlook.sourceCalendar">取得元の予定表</label><select id="cfg-outlook-source-select" aria-describedby="cfg-outlook-source-status"></select><button class="btn" type="button" data-calendar-refresh><span data-i18n="outlook.refreshList">一覧を取得</span></button></div>
               <input type="text" name="outlookCalendarName" value="Calendar" hidden aria-label="取得元の予定表" data-i18n-attrs="aria-label=outlook.sourceCalendar" placeholder="例: 予定表">
               <p class="settingsTagHint" id="cfg-outlook-source-status" data-calendar-status role="status" aria-live="polite"></p>
             </div>
@@ -556,7 +556,7 @@
             <p class="settingsTagHint" id="outlook-write-gate-hint" data-i18n="outlook.writeGateHint">初期設定はOFFです。ONにすると、タスクごとにONにした予定の変更を送信します。OFFでもOutlookからの取得は続けられます。</p>
             <label class="uiToggle"><input type="checkbox" name="outlookWriteDefault" class="uiToggleInput" role="switch"><span class="themeToggleTrack" aria-hidden="true"><span class="themeToggleThumb"></span></span><span class="themeToggleLabel"><span data-i18n="ui.1b26386d86">新しいタスクをOutlookへ登録する（既定）</span></span></label>
             <div class="outlookCalendarPicker" data-outlook-calendar-picker="target">
-              <div class="settingsInlineRow settingsModelRow"><label for="cfg-outlook-target-select" data-i18n="ui.d245315c64">登録先の予定表</label><select id="cfg-outlook-target-select" aria-describedby="cfg-outlook-target-status"></select><button class="btn" type="button" data-calendar-refresh><span data-i18n="outlook.refreshList">一覧を再取得</span></button></div>
+              <div class="settingsInlineRow settingsModelRow"><label for="cfg-outlook-target-select" data-i18n="ui.d245315c64">登録先の予定表</label><select id="cfg-outlook-target-select" aria-describedby="cfg-outlook-target-status"></select><button class="btn" type="button" data-calendar-refresh><span data-i18n="outlook.refreshList">一覧を取得</span></button></div>
               <input type="text" name="outlookWriteCalendarName" value="Calendar" hidden aria-label="登録先の予定表" data-i18n-attrs="aria-label=ui.d245315c64" placeholder="例: 予定表">
               <p class="settingsTagHint" id="cfg-outlook-target-status" data-calendar-status role="status" aria-live="polite"></p>
             </div>

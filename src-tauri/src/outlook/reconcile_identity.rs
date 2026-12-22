@@ -35,16 +35,20 @@ impl<T: Clone> UidIndex<T> {
 
 #[derive(Default)]
 pub(super) struct LookupCache {
+    progress: Option<worker::Progress>,
     folders: HashMap<String, Result<w::IDispatch, String>>,
     identities: UidIndex<w::IDispatch>,
     legacy_identities: UidIndex<w::IDispatch>,
 }
 impl LookupCache {
+    pub(super) fn for_import(progress: &worker::Progress) -> Self {
+        Self { progress: Some(progress.clone()), ..Self::default() }
+    }
     pub(super) fn legacy_imported(&mut self, folder:&w::IDispatch, uid:&str)->Result<Option<w::IDispatch>,String>{
         let calendar=calendars::identify(folder)?;
         self.legacy_identities.lookup(&calendar,uid,||{
             let mut normalized:HashMap<String,Vec<w::IDispatch>>=HashMap::new();
-            for (id,items) in master_catalog(folder)? {
+            for (id,items) in master_catalog(folder, self.progress.as_ref())? {
                 let key=legacy::stable_series_id(&id).ok_or("Outlookの予定識別情報を完全に確認できません")?;
                 normalized.entry(key).or_default().extend(items);
             }
@@ -81,10 +85,10 @@ impl LookupCache {
             automation::text(folder, "EntryID")?
         );
         self.identities
-            .lookup(&calendar, uid, || master_catalog(folder))
+            .lookup(&calendar, uid, || master_catalog(folder, self.progress.as_ref()))
     }
 }
-fn master_catalog(folder: &w::IDispatch) -> Result<HashMap<String, Vec<w::IDispatch>>, String> {
+fn master_catalog(folder: &w::IDispatch, progress: Option<&worker::Progress>) -> Result<HashMap<String, Vec<w::IDispatch>>, String> {
     let items = automation::object_get(folder, "Items")?;
     // IncludeRecurrences=false prevents an unbounded recurring master from
     // expanding into an infinite catalog. Never Restrict this lookup by date.
@@ -99,6 +103,10 @@ fn master_catalog(folder: &w::IDispatch) -> Result<HashMap<String, Vec<w::IDispa
     let mut item = automation::optional_method(&items, "GetFirst", &[])?;
     let mut seen = 0;
     while let Some(candidate) = item {
+        // A cancelled scan is never evidence that an appointment is absent.
+        if progress.is_some_and(worker::Progress::is_closed) {
+            return Err("Import cancelled".into());
+        }
         seen += 1;
         if seen > SAFETY_MAX_ITEMS {
             return Err("Outlookの識別情報照合中に予定件数が安全上限を超えました".into());

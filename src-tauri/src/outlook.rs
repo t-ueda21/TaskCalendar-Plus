@@ -1,20 +1,17 @@
 //! Outlook COM連携。
 //!
 //! windows-rs + winsafe(late-bound IDispatch自動化)でOutlookの予定を取得する。
-//! COMはCOMアパートメント(STA)に紐づくため、専用スレッドを1本立てて
-//! そこでCoInitializeEx済みの状態を保ち、以降のOutlook操作はすべて
-//! そのスレッド上で処理する(呼び出し側のスレッドをブロックしないため)。
+//! COMオブジェクトは各操作専用のSTAスレッド内で取得・解放する。
+//! 予定の同期と書き込みは直列化し、予定表候補の探索とは分離する。
 
 use serde_json::{Value, json};
-use std::sync::OnceLock;
-use std::sync::mpsc as std_mpsc;
-use std::thread;
-use tokio::sync::oneshot;
+use tokio::sync::Semaphore;
 use winsafe::prelude::*;
 use winsafe::{self as w, co};
 use windows::Win32::System::Variant::VARIANT as AutomationValue;
 
 mod automation;
+pub(crate) mod worker;
 pub(crate) mod fields;
 pub(crate) mod series_store;
 pub(crate) use series_store::apply_series_result;
@@ -146,15 +143,6 @@ pub struct AutomaticImport {
     pub generation: i64,
 }
 
-struct OutlookRequest {
-    automatic: Option<AutomaticImport>,
-    tracked: Vec<reconcile::Tracked>,
-    legacy:Vec<reconcile::legacy::Target>,
-    calendar_name: String,
-    range: OutlookSyncRange,
-    reply: oneshot::Sender<Result<OutlookSnapshot, String>>,
-}
-
 #[derive(Clone)]
 pub struct WriteRequest {
     pub authorization: Option<WriteAuthorization>,
@@ -175,73 +163,13 @@ pub struct WriteAuthorization {pub conn:std::sync::Arc<std::sync::Mutex<rusqlite
 #[derive(Default)]
 pub struct WriteIdentity { pub deleted_existing: bool, pub remote: Option<reconcile::RemoteIdentity>, pub entry_id: String, pub store_id: String, pub occurrence_key: String, pub series_id: String }
 
-enum WorkerRequest { Series(Box<recurrence::SeriesEditRequest>,WriteAuthorization,String,oneshot::Sender<Result<recurrence::SeriesEditResult,String>>), Fetch(OutlookRequest), Write(Box<WriteRequest>, oneshot::Sender<Result<WriteIdentity, String>>), Calendars(oneshot::Sender<Result<CalendarList,String>>) }
-
-impl WorkerRequest {
-    fn fail(self, message: String) {
-        match self {Self::Series(_,_,_,reply)=>{let _=reply.send(Err(message));}, Self::Calendars(reply) => {let _=reply.send(Err(message));}, Self::Fetch(request) => { let _ = request.reply.send(Err(message)); }, Self::Write(_, reply) => { let _ = reply.send(Err(message)); } }
-    }
-}
-
-static WORKER: OnceLock<std_mpsc::Sender<WorkerRequest>> = OnceLock::new();
-
 #[test]
 fn current_time_excludes_past_starts() { OutlookSyncRange::assert_current_time_boundary(); }
 
-fn worker_sender() -> std_mpsc::Sender<WorkerRequest> {
-    WORKER
-        .get_or_init(|| {
-            let (tx, rx) = std_mpsc::channel::<WorkerRequest>();
-            thread::Builder::new()
-                .name("outlook-com-worker".into())
-                .spawn(move || outlook_worker_loop(rx))
-                .expect("spawn outlook COM worker thread");
-            tx
-        })
-        .clone()
-}
-
-fn outlook_worker_loop(rx: std_mpsc::Receiver<WorkerRequest>) {
-    let com_guard = w::CoInitializeEx(co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE);
-    let _com_guard = match com_guard {
-        Ok(g) => g,
-        Err(e) => {
-            let msg = format!("CoInitializeEx に失敗しました: {e}");
-            for req in rx {
-                req.fail(msg.clone());
-            }
-            return;
-        }
-    };
-    for req in rx {
-        match req {
-            WorkerRequest::Series(request,authorization,task_id,reply)=>{let result=(||{
-                let conn=authorization.conn.lock().map_err(|_|"Database lock failed")?;
-                if !crate::outlook_jobs::write_is_authorized(&conn,&task_id,"series",authorization.revision).map_err(|e|e.to_string())?{return Err("Outlookへの送信は停止しています".into());}
-                let ns=automation::object_method(&connect_outlook()?,"GetNamespace",&[AutomationValue::from("MAPI")])?;
-                recurrence::execute(&ns,&request)
-            })();let _=reply.send(result);},
-            WorkerRequest::Calendars(reply) => {let _=reply.send(calendars::discover());},
-            WorkerRequest::Fetch(req) => {
-                let result = (|| {
-                    // An import may be queued behind a write on this STA thread.
-                    if let Some(check) = req.automatic {
-                        let db = check.conn.lock().map_err(|_| "Database lock failed")?;
-                        if crate::data_changes::import_generation(&db).map_err(|e| e.to_string())? != check.generation {
-                            return Err("Outlook自動同期の設定が変更されました".into());
-                        }
-                    }
-                    let mut snapshot = get_outlook_events(&req.calendar_name, req.range)?;
-                    reconcile::adopt_legacy(&mut snapshot, &req.calendar_name, req.legacy);
-                    snapshot.observations = reconcile::observe(req.tracked, &snapshot.events, &snapshot.cancelled);
-                    Ok(snapshot)
-                })();
-                let _ = req.reply.send(result);
-            }
-            WorkerRequest::Write(request, reply) => { let _ = reply.send(write_outlook_event(&request)); },
-        }
-    }
-    // _com_guardのDropでCoUninitializeが呼ばれる(ここまでスレッド生存)。
+fn with_com<T>(job: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _com = w::CoInitializeEx(co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE)
+        .map_err(|e| format!("CoInitializeEx に失敗しました: {e}"))?;
+    job()
 }
 
 /// Outlookカレンダーから予定一覧を取得する(F-OUTLOOK-001, 002, 005)。
@@ -263,38 +191,72 @@ pub async fn fetch_events_in_range(calendar_name: String, range: OutlookSyncRang
 pub async fn fetch_for_sync(calendar_name: String, range: OutlookSyncRange, tracked: Vec<reconcile::Tracked>) -> Result<OutlookSnapshot, String> {
     fetch_reconcile(calendar_name,range,tracked,Vec::new(),None).await
 }
-pub async fn fetch_reconcile(
+#[cfg(test)]
+async fn fetch_reconcile(
     calendar_name: String, range: OutlookSyncRange, tracked: Vec<reconcile::Tracked>,
     legacy: Vec<reconcile::legacy::Target>, automatic: Option<AutomaticImport>,
 ) -> Result<OutlookSnapshot, String> {
-    let tx = worker_sender();
-    let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(WorkerRequest::Fetch(OutlookRequest {
-        tracked,legacy,automatic,
-        calendar_name,
-        range,
-        reply: reply_tx,
-    }))
-    .map_err(|_| "Outlookワーカースレッドが終了しています".to_string())?;
-    reply_rx
-        .await
-        .map_err(|_| "Outlookワーカーからの応答がありませんでした".to_string())?
+    let (progress, _stage) = tokio::sync::watch::channel("");
+    read_snapshot(calendar_name, range, tracked, legacy, automatic, progress).await
 }
 
-pub async fn fetch_calendars() -> Result<CalendarList,String> {
-    let (reply,response)=oneshot::channel();
-    worker_sender().send(WorkerRequest::Calendars(reply)).map_err(|_|"Outlook worker stopped")?;
-    response.await.map_err(|_|"Outlook worker did not return a response")?
+struct Import<'a> {
+    namespace: &'a w::IDispatch,
+    folder: &'a w::IDispatch,
+    progress: worker::Progress,
+    series: reconcile::SeriesCache,
 }
 
-pub async fn edit_series(request:recurrence::SeriesEditRequest,authorization:WriteAuthorization,task_id:String)->Result<recurrence::SeriesEditResult,String>{
-    let(reply,response)=oneshot::channel();worker_sender().send(WorkerRequest::Series(Box::new(request),authorization,task_id,reply)).map_err(|_|"Outlook worker stopped")?;
-    response.await.map_err(|_|"Outlook worker did not return a response")?
+pub async fn read_snapshot(
+    calendar_name: String, range: OutlookSyncRange, tracked: Vec<reconcile::Tracked>,
+    legacy: Vec<reconcile::legacy::Target>, automatic: Option<AutomaticImport>,
+    progress: worker::Progress,
+) -> Result<OutlookSnapshot, String> {
+    // Imports are serialized. A second slot allows a retry after a stuck read.
+    static READS: Semaphore = Semaphore::const_new(2);
+    worker::read(&READS, move || {
+        if let Some(check) = automatic {
+            let db = check.conn.lock().map_err(|_| "Database lock failed")?;
+            if crate::data_changes::import_generation(&db).map_err(|e| e.to_string())? != check.generation {
+                return Err("Outlook自動同期の設定が変更されました".into());
+            }
+        }
+        progress.send("outlook.timeoutConnecting").map_err(|_| "Import cancelled")?;
+        let outlook = connect_outlook()?;
+        let namespace = automation::object_method(&outlook, "GetNamespace", &[AutomationValue::from("MAPI")])?;
+        let folder = find_calendar_folder(&namespace, &calendar_name)?;
+        let mut import = Import { namespace: &namespace, folder: &folder, progress, series: Default::default() };
+        import.progress.send("outlook.timeoutReading").map_err(|_| "Import cancelled")?;
+        let mut snapshot = get_outlook_events(&mut import, range)?;
+        import.progress.send("outlook.timeoutChecking").map_err(|_| "Import cancelled")?;
+        reconcile::adopt_legacy(&mut snapshot, &mut import, legacy);
+        snapshot.observations = reconcile::observe(&mut import, tracked, &snapshot.events, &snapshot.cancelled)?;
+        Ok(snapshot)
+    }).await
 }
-pub async fn write_event(request: WriteRequest) -> Result<WriteIdentity,String> {
-    let (reply, response) = oneshot::channel();
-    worker_sender().send(WorkerRequest::Write(Box::new(request),reply)).map_err(|_| "Outlook worker stopped")?;
-    response.await.map_err(|_| "Outlook worker did not return a response")?
+
+pub async fn fetch_calendars() -> Result<CalendarList, String> {
+    static LIST: Semaphore = Semaphore::const_new(1);
+    let (progress, _stage) = tokio::sync::watch::channel("");
+    worker::read(&LIST, move || calendars::discover(&progress)).await
+}
+
+pub async fn edit_series(
+    request: recurrence::SeriesEditRequest, authorization: WriteAuthorization, task_id: String,
+) -> Result<recurrence::SeriesEditResult, String> {
+    worker::write(move || {
+        let conn = authorization.conn.lock().map_err(|_| "Database lock failed")?;
+        if !crate::outlook_jobs::write_is_authorized(&conn, &task_id, "series", authorization.revision)
+            .map_err(|e| e.to_string())? {
+            return Err("Outlookへの送信は停止しています".into());
+        }
+        let ns = automation::object_method(&connect_outlook()?, "GetNamespace", &[AutomationValue::from("MAPI")])?;
+        recurrence::execute(&ns, &request)
+    }).await
+}
+
+pub async fn write_event(request: WriteRequest) -> Result<WriteIdentity, String> {
+    worker::write(move || write_outlook_event(&request)).await
 }
 
 const TASK_KEY_PROPERTY: &str = "TCPlusTaskKey";
@@ -660,22 +622,31 @@ fn extract_teams_meeting_url(body: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-fn collect_bounded<T>(
+fn visit_bounded<T>(
     limit: usize,
     mut next: impl FnMut() -> Result<Option<T>, String>,
+    mut visit: impl FnMut(T) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut count = 0;
+    while let Some(item) = next()? {
+        if count == limit {
+            return Err(format!("Outlookの予定件数が安全上限({limit})を超えています"));
+        }
+        visit(item)?;
+        count += 1;
+    }
+    Ok(())
+}
+
+fn collect_bounded<T>(
+    limit: usize, next: impl FnMut() -> Result<Option<T>, String>,
 ) -> Result<Vec<T>, String> {
     let mut items = Vec::new();
-    loop {
-        match next()? {
-            None => return Ok(items),
-            Some(_) if items.len() >= limit => {
-                return Err(format!(
-                    "Outlookの予定件数が安全上限({limit})を超えています"
-                ));
-            }
-            Some(item) => items.push(item),
-        }
-    }
+    visit_bounded(limit, next, |item| {
+        items.push(item);
+        Ok(())
+    })?;
+    Ok(items)
 }
 
 fn next_outlook_item(items: &w::IDispatch, method: &str) -> Result<Option<w::IDispatch>, String> {
@@ -689,15 +660,11 @@ fn invoke_optional_dispatch(items: &w::IDispatch, method: &str, params: &[Automa
     automation::optional_method(items,method,params)
 }
 
-fn get_outlook_events(calendar_name: &str, range: OutlookSyncRange) -> Result<OutlookSnapshot, String> {
-    let outlook = connect_outlook()?;
-    let namespace = outlook
-        .invoke_method("GetNamespace", &[&w::Variant::from_str("MAPI")])
-        .map_err(|e| format!("GetNamespace('MAPI')に失敗しました: {e}"))?
-        .unwrap_dispatch_opt()
-        .ok_or_else(|| "GetNamespace('MAPI')に失敗しました".to_string())?;
-    let calendar_folder = find_calendar_folder(&namespace, calendar_name)?;
-
+fn get_outlook_events(
+    import: &mut Import<'_>, range: OutlookSyncRange,
+) -> Result<OutlookSnapshot, String> {
+    let calendar_folder = import.folder;
+    let progress = &import.progress;
     let items = calendar_folder
         .invoke_get("Items", &[])
         .map_err(|e| format!("Itemsコレクションの取得に失敗しました: {e}"))?
@@ -719,28 +686,61 @@ fn get_outlook_events(calendar_name: &str, range: OutlookSyncRange) -> Result<Ou
         .map_err(|e| format!("Outlookの予定を絞り込めません: {e}"))?
         .unwrap_dispatch_opt()
         .ok_or_else(|| "Outlookの予定を絞り込めません".to_string())?;
-    let mut first = true;
-    let fetched_items = collect_bounded(SAFETY_MAX_ITEMS as usize, || {
-        let method = if first { "GetFirst" } else { "GetNext" };
-        first = false;
-        next_outlook_item(&filtered_items, method)
+    let calendar_ref = calendars::identify(calendar_folder)?;
+    let mut events = Vec::new();
+    let mut cancelled = Vec::new();
+    let mut method = "GetFirst";
+    // Release each appointment before asking Outlook for the next one.
+    visit_bounded(SAFETY_MAX_ITEMS as usize, || {
+        if progress.is_closed() { return Err("Import cancelled".into()); }
+        let next = next_outlook_item(&filtered_items, method);
+        method = "GetNext";
+        next
+    }, |item| {
+        if progress.is_closed() { return Err("Import cancelled".into()); }
+        if automation::integer(&item, "Class")? == OL_APPOINTMENT_CLASS {
+            let (event, active) = reconcile::read_cached(&item, None, Some(calendar_folder), &mut import.series)?;
+            if event.remote.as_ref().is_some_and(|meta| calendars::same_calendar(&meta.calendar, &calendar_ref))
+                && range.accepts_new_event(&event) {
+                if active { events.push(event); } else { cancelled.push(event); }
+            }
+        }
+        Ok(())
     })?;
-
-    let calendar_ref=calendars::identify(&calendar_folder)?;
-    let mut events=Vec::new();let mut cancelled=Vec::new();
-    for item in fetched_items {
-        if automation::integer(&item,"Class")?!=OL_APPOINTMENT_CLASS {continue;}
-        let (event,active)=reconcile::read_item(&item,None,Some(&calendar_folder))?;
-        if !event.remote.as_ref().is_some_and(|meta|calendars::same_calendar(&meta.calendar,&calendar_ref)) {continue;}
-        if !range.accepts_new_event(&event) {continue;}
-        if active {events.push(event);}else{cancelled.push(event);}
-    }
     Ok(OutlookSnapshot { events, range,calendar_ref,observations:Vec::new(),cancelled,legacy_removed:Vec::new(),warnings:Vec::new() })
 }
 
 #[cfg(test)]
 mod sync_range_tests {
     use super::*;
+
+    #[test]
+    fn releases_each_appointment_before_requesting_the_next() {
+        let appointment = std::rc::Rc::new(());
+        let mut n = 0;
+        let mut seen = 0;
+        visit_bounded(3, || {
+            assert_eq!(std::rc::Rc::strong_count(&appointment), 1);
+            n += 1;
+            Ok((n <= 3).then(|| appointment.clone()))
+        }, |_| {
+            seen += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(seen, 3);
+    }
+
+    #[test]
+    fn failed_appointment_stops_enumeration_without_reading_the_rest() {
+        let mut n = 0;
+        let result = visit_bounded(3, || {
+            n += 1;
+            Ok((n <= 3).then_some(n))
+        }, |_| Err("unreadable".into()));
+        assert_eq!(result, Err("unreadable".into()));
+        assert_eq!(n, 1);
+    }
+
 
     #[test]
     fn current_mode_excludes_ongoing_starts_but_explicit_range_includes_overlap() {

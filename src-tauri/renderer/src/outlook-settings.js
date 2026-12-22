@@ -1,6 +1,6 @@
 import { formatDateKey, getDialogTagsForMonth } from './ui-utils.js';
 import { t as translate } from './i18n.js';
-import { loadOutlookCalendars, populateOutlookCalendars } from './outlook-calendar-picker.js';
+import { populateOutlookCalendars } from './outlook-calendar-picker.js';
 import { wireLegacySourceReview } from './outlook-legacy-source.js';
 import { nativeChangesConnected, requestDataRefresh } from './native-changes.js';
 
@@ -136,10 +136,7 @@ export function wireOutlookSync(dialog, Store, { getTagMgrMonth, getSelectedDate
   });
 
   return {
-    activate() {
-      refreshJobs();
-      void loadOutlookCalendars(dialog);
-    },
+    activate: refreshJobs,
     refreshTagOptions,
     readSettings() {
       return {

@@ -93,6 +93,25 @@ fn sync(c: &Connection, s: &OutlookSnapshot) -> Value {
 }
 
 #[test]
+fn legacy_rescan_skips_confirmed_events_and_keeps_uncertain_exceptions() {
+    let c = db();
+    let source = calendar("A");
+    for id in ["present", "cancelled", "uncertain", "missing"] {
+        row(&c, id, Some(&source));
+    }
+    row(&c, "other", Some(&calendar("B")));
+    let mut s = snapshot(&source);
+    s.events.push(event("present", &source));
+    s.cancelled.push(event("cancelled", &source));
+    let mut uncertain = event("uncertain", &source);
+    uncertain.is_recurring = true;
+    s.cancelled.push(uncertain);
+    let targets = legacy_targets(&c).unwrap();
+    let missing: Vec<_> = legacy::unresolved(&s, &targets).into_iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(missing, ["missing", "uncertain"]);
+}
+
+#[test]
 fn legacy_targets_preserve_source_and_revision() {
     let c = db();
     let source = calendar("A");

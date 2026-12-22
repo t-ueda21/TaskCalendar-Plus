@@ -199,6 +199,11 @@ static VTABLE: IDispatch_Vtbl = IDispatch_Vtbl {
     Invoke: invoke,
 };
 
+// Any unintended COM invocation will find no reply.
+pub(super) fn unused_dispatch() -> w::IDispatch {
+    items(vec![])
+}
+
 fn items(replies: Vec<Reply>) -> w::IDispatch {
     let raw = Box::into_raw(Box::new(Items {
         vtable: &VTABLE,
@@ -380,7 +385,7 @@ fn calendar_discovery_keeps_siblings_when_one_folder_is_inaccessible() {
         Reply{status:HRESULT(0),kind:VT_DISPATCH,item:true},
     ]);
     let mut warnings=Vec::new();
-    let folders=calendars::children(&source,&mut warnings).expect("keep readable siblings");
+    let folders=calendars::children(&source,&mut warnings,||false).expect("keep readable siblings");
     assert_eq!(warnings.len(),1);
     assert_eq!(folders.len(),2);
     drop(folders);
