@@ -4,11 +4,11 @@ TaskCalendar+ は、予定と作業記録を管理する Windows アプリです
 
 **[Windows 版をダウンロード](https://github.com/t-ueda21/TaskCalendar-Plus/releases/latest)** ・ [アプリ紹介（約50秒）](#video-intro) ・ [機能と内部処理（6分25秒）](#video-guide)
 
-> **[v4.0.9](docs/releases/v4.0.9.md)** で日本語ナレーション・字幕付きの動画を2本追加しました。v4.0.9 への更新時はアプリ内の「更新内容」からも再生できます。
+> **[v4.0.10](docs/releases/v4.0.10.md)** で Outlook 同期の待ち時間を減らしました。タイムアウトした場合は、どの処理で止まったかを表示します。
 
 ## インストール
 
-[EXE](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.9/TaskCalendar%2B_4.0.9_x64-setup.exe) または [インストーラー入り ZIP](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.9/TaskCalendar%2B_4.0.9_x64-setup.zip) を選択してください。ZIP は展開後に EXE を実行します。既存のアプリからも更新可能です。
+[EXE](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.10/TaskCalendar%2B_4.0.10_x64-setup.exe) または [インストーラー入り ZIP](https://github.com/t-ueda21/TaskCalendar-Plus/releases/download/v4.0.10/TaskCalendar%2B_4.0.10_x64-setup.zip) を選択してください。ZIP は展開後に EXE を実行します。既存のアプリからも更新可能です。
 
 [変更履歴](CHANGELOG.md) ・ [サンプルデータ](docs/examples/sample-backup.json) ・ [v3.0.4 の更新画面とリファクタリングの比較](docs/reviews/v3.0.4.md)
 
